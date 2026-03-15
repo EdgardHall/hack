@@ -37,13 +37,13 @@ from robots.leap_hand.ik_retargeting     import IKRetargeter, palm_quat
 from robots.leap_hand.arm_ik             import ArmIKSolver
 
 # ── Tunable constants ─────────────────────────────────────────────────────────
-CAMERA_ID    = 0       # 0 = webcam / seule caméra détectée. Mettre 1 quand la ZED est branchée.
+CAMERA_ID    = 4       # 0 = webcam / seule caméra détectée. Mettre 1 quand la ZED est branchée.
 N_SUBSTEPS   = 16       # lighter physics load for better FPS/thermals
 
 # ── Mode toggle ───────────────────────────────────────────────────────────────
 # False = monocular (left frame only, Y fixed) → tune IK first.
 # True  = stereo    (epipolar + triangulated depth) → requires ZED camera.
-STEREO_DEPTH = True
+STEREO_DEPTH = False  # mettre True une fois le tracking validé
 
 # One Euro Filter — joints (16-dim)
 JOINT_FREQ   = 30.0    # Hz: expected vision loop rate

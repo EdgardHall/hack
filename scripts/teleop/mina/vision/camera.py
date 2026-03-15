@@ -19,9 +19,7 @@ class ZEDCamera:
         self.cap = cv2.VideoCapture(camera_id)
         self.y_offset = y_offset
 
-        # 2. Lower capture load for better FPS/thermals (SBS 1280x720 => 640x720 per eye)
-        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        # ZED 2i native SBS = 1344x376 @ 30fps. Don't force 1280x720 (breaks ZED).
         self.cap.set(cv2.CAP_PROP_FPS, 30)
         self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
