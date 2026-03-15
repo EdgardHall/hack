@@ -78,14 +78,14 @@ MORPH_SCALE_MAX = 1.50
 # Bras — sensibilité par axe [x-latéral, y-profondeur, z-hauteur] (repère robot)
 # Le z-axis MediaPipe Pose (profondeur mono) est le plus bruité → y-profondeur plus faible.
 # Augmenter un axe = plus de déplacement du bras dans cette direction.
-ARM_RIGHT_AXIS_GAIN = np.array([1.7, 0.9, 2.2])  # [latéral, profondeur, hauteur]
-ARM_LEFT_AXIS_GAIN  = np.array([1.7, 0.9, 2.2])
+ARM_RIGHT_AXIS_GAIN = np.array([1, 0.9, 1])  # [latéral, profondeur, hauteur]
+ARM_LEFT_AXIS_GAIN  = np.array([1, 0.9, 1])
 
 # Torso-relative arm control
 USE_TORSO_RELATIVE = True
-_MP_SIGN_X = -1.0   # latéral : flip camera non-miroir
-_MP_SIGN_Y = -1.0   # mp.y(up) → robot.z : sens opposé
-_MP_SIGN_Z = -1.0   # mp.z(toward-cam) → robot.y(fwd) : sens opposé
+_MP_SIGN_X = 1.0   # latéral : flip camera non-miroir
+_MP_SIGN_Y = -1.0   # mp.y pointe vers le BAS dans MP world → inverser pour robot.z(up)
+_MP_SIGN_Z = 1.0   # mp.z(toward-cam) → robot.y(fwd) : sens opposé
 
 # Référence torse stable : mélange épaule + centre torse (hanches+épaules)
 # 0.0 = épaule pure (ancien comportement)  1.0 = centre torse pur
@@ -447,8 +447,9 @@ _left_sh_start    = None   # position épaule gauche au moment de la calibration
 _last_left_target = None
 _left_mono_ref_span = None
 
-_mp_right_hand_rel_ref = None
-_mp_left_hand_rel_ref  = None
+_mp_right_hand_rel_ref  = None
+_mp_left_hand_rel_ref   = None
+_mp_left_smoothed_rel   = None   # signal capteur bras gauche filtré + clampé (pipeline copy.py)
 
 _arm_scale_left  = 1.0
 _arm_scale_right = 1.0
@@ -515,7 +516,8 @@ def _update(robot:        TeleopMujocoSimulator,
             tracker:      StereoHandTracker,
             pose_tracker: ArmTracker,
             pos_f:        OneEuroFilter,
-            left_pos_f:   OneEuroFilter) -> None:
+            left_pos_f:   OneEuroFilter,
+            right_torso_f: 'OneEuroFilter | None' = None) -> None:
     """
     Capture une frame, calcule IK bras + vitesse buste, écrit dans robot.
     Appelé une fois par itération de boucle, avant robot.step().
@@ -524,7 +526,7 @@ def _update(robot:        TeleopMujocoSimulator,
     global _wrist_ref_angle, _pitch_ref_angle, _yaw_ref_angle, _last_hand_time
     global _right_ref_pos, _right_ee_start, _right_sh_start, _last_right_target
     global _left_ref_pos, _left_ee_start, _left_sh_start, _last_left_target, _left_mono_ref_span
-    global _mp_right_hand_rel_ref, _mp_left_hand_rel_ref
+    global _mp_right_hand_rel_ref, _mp_left_hand_rel_ref, _mp_left_smoothed_rel
     global _arm_scale_left, _arm_scale_right
     global _robot_reach_left, _robot_reach_right, _robot_shoulder_w
     global _prev_bust_pos, _prev_shoulder_yaw
@@ -548,11 +550,14 @@ def _update(robot:        TeleopMujocoSimulator,
         pos_f.reset()
         if left_pos_f is not None:
             left_pos_f.reset()
+        if right_torso_f is not None:
+            right_torso_f.reset()
         _right_ref_pos = None; _right_ee_start = None; _right_sh_start = None; _last_right_target = None
         _left_ref_pos  = None; _left_ee_start  = None; _left_sh_start  = None
         _last_left_target = None; _left_mono_ref_span = None
         _mp_right_hand_rel_ref = None
         _mp_left_hand_rel_ref  = None
+        _mp_left_smoothed_rel  = None
         _prev_bust_pos = None; _prev_shoulder_yaw = None
         _bust_vx_smooth = _bust_vy_smooth = _bust_vyaw_smooth = 0.0
         robot._bust_vx  = robot._bust_vy  = robot._bust_vyaw  = 0.0
@@ -696,9 +701,12 @@ def _update(robot:        TeleopMujocoSimulator,
         mujoco.mj_forward(model, data)
         _right_ee_start = data.xpos[ik_right.ee_body_id].copy()
         _right_sh_start = data.xpos[model.body("arm_right_shoulder_pitch").id].copy()
-        _last_right_target = None    # reset pour éviter spike au premier frame
-        _mp_right_hand_rel_ref = None  # capture au prochain frame
+        _last_right_target    = None   # reset pour éviter spike au premier frame
+        _mp_right_hand_rel_ref = None  # capture au prochain frame (sur signal filtré)
         _mp_left_hand_rel_ref  = None
+        _mp_left_smoothed_rel  = None
+        if right_torso_f is not None:
+            right_torso_f.reset()
 
         morph = _pose_morphology(pose_res)
         if (morph is not None and _robot_reach_left is not None
@@ -730,20 +738,20 @@ def _update(robot:        TeleopMujocoSimulator,
             rsh = _stable_shoulder(plm, "right")          # épaule stabilisée (hanche+épaule)
             rwr = np.array([plm[16].x, plm[16].y, plm[16].z])
             hand_rel = _mp_world_to_robot(rwr - rsh)
+            # Filtrage en espace capteur (pipeline copy.py)
+            hand_rel_f = right_torso_f(hand_rel) if right_torso_f is not None else hand_rel
             if _mp_right_hand_rel_ref is None:
-                _mp_right_hand_rel_ref = hand_rel.copy()
-            delta_torso   = (hand_rel - _mp_right_hand_rel_ref) * _arm_scale_right * ARM_RIGHT_AXIS_GAIN
+                _mp_right_hand_rel_ref = hand_rel_f.copy()
+            delta_torso   = (hand_rel_f - _mp_right_hand_rel_ref) * _arm_scale_right * ARM_RIGHT_AXIS_GAIN
             # Ancre sur l'épaule courante (compense le déplacement du robot lors de la marche)
             cur_r_sh      = data.xpos[model.body("arm_right_shoulder_pitch").id].copy()
             ee_offset     = _right_ee_start - _right_sh_start
             arm_target_pos = cur_r_sh + ee_offset + delta_torso
         elif _right_ref_pos is not None and _right_ee_start is not None:
             right_delta   = np.array([sim_x, sim_y, sim_z]) - _right_ref_pos
-            arm_target_pos = _right_ee_start + right_delta * _arm_scale_right * ARM_RIGHT_GAIN
+            arm_target_pos = _right_ee_start + right_delta * _arm_scale_right * ARM_RIGHT_AXIS_GAIN
 
         if arm_target_pos is not None:
-            # Lissage OneEuro (même traitement que le bras gauche)
-            arm_target_pos = pos_f(arm_target_pos)
             # Limite de déplacement max par frame (évite les téléportations sur jitter MediaPipe)
             if _last_right_target is not None:
                 delta_rt = arm_target_pos - _last_right_target
@@ -764,8 +772,19 @@ def _update(robot:        TeleopMujocoSimulator,
             lwr = np.array([plm[15].x, plm[15].y, plm[15].z])
             hand_rel_l = _mp_world_to_robot(lwr - lsh)
 
+            # 1. Filtrage en espace capteur (pipeline copy.py)
+            hand_rel_l_f = left_pos_f(hand_rel_l) if left_pos_f is not None else hand_rel_l.copy()
+
+            # 2. MOCAP_MAX_STEP en espace capteur sur le signal filtré
+            if _mp_left_smoothed_rel is not None:
+                d_sens    = hand_rel_l_f - _mp_left_smoothed_rel
+                dist_sens = np.linalg.norm(d_sens)
+                if dist_sens > MOCAP_MAX_STEP:
+                    hand_rel_l_f = _mp_left_smoothed_rel + d_sens * (MOCAP_MAX_STEP / dist_sens)
+            _mp_left_smoothed_rel = hand_rel_l_f.copy()
+
             if _left_calib_flag:
-                _mp_left_hand_rel_ref = hand_rel_l.copy()
+                _mp_left_hand_rel_ref = hand_rel_l_f.copy()   # référence sur signal filtré
                 mujoco.mj_forward(model, data)
                 _left_ee_start = data.xpos[ik_left.ee_body_id].copy()
                 _left_sh_start = data.xpos[model.body("arm_left_shoulder_pitch").id].copy()
@@ -775,18 +794,11 @@ def _update(robot:        TeleopMujocoSimulator,
                 _left_calib_flag = False
 
             if _mp_left_hand_rel_ref is not None and _left_ee_start is not None:
-                delta_l   = (hand_rel_l - _mp_left_hand_rel_ref) * _arm_scale_left * ARM_LEFT_AXIS_GAIN
+                delta_l   = (_mp_left_smoothed_rel - _mp_left_hand_rel_ref) * _arm_scale_left * ARM_LEFT_AXIS_GAIN
                 # Ancre sur l'épaule courante (compense le déplacement du robot lors de la marche)
                 cur_l_sh  = data.xpos[model.body("arm_left_shoulder_pitch").id]
                 ee_offset_l = _left_ee_start - _left_sh_start
                 target_lh = cur_l_sh + ee_offset_l + delta_l
-                if left_pos_f is not None:
-                    target_lh = left_pos_f(target_lh)
-                if _last_left_target is not None:
-                    delta_lt = target_lh - _last_left_target
-                    dist_lt  = np.linalg.norm(delta_lt)
-                    if dist_lt > MOCAP_MAX_STEP:
-                        target_lh = _last_left_target + delta_lt * (MOCAP_MAX_STEP / dist_lt)
                 _last_left_target = target_lh.copy()
                 ik_left.solve(model, data, target_lh)
                 robot._arm_left_q = ik_left._last_q.copy()
@@ -903,8 +915,9 @@ def main():
     robot._ik_left  = ik_left
 
     # ── Filters ─────────────────────────────────────────────────────────────
-    pos_f      = OneEuroFilter(POS_FREQ, min_cutoff=POS_MC, beta=POS_BETA)
-    left_pos_f = OneEuroFilter(POS_FREQ, min_cutoff=POS_MC, beta=POS_BETA)
+    pos_f         = OneEuroFilter(POS_FREQ, min_cutoff=POS_MC, beta=POS_BETA)
+    left_pos_f    = OneEuroFilter(POS_FREQ, min_cutoff=POS_MC, beta=POS_BETA)
+    right_torso_f = OneEuroFilter(POS_FREQ, min_cutoff=POS_MC, beta=POS_BETA)
 
     # ── Init pose bras ───────────────────────────────────────────────────────
     _init_arms(robot.mj_model, robot.mj_data, ik_right, ik_left)
@@ -944,7 +957,7 @@ def main():
     try:
         while robot.mj_viewer.is_running():
             # 1. Téléop : camera → MediaPipe → IK bras + vitesse buste
-            _update(robot, zed, tracker, pose_tracker, pos_f, left_pos_f)
+            _update(robot, zed, tracker, pose_tracker, pos_f, left_pos_f, right_torso_f)
 
             # 2. Policy locomotion → actions jambes
             actions = controller.update(obs.numpy())
