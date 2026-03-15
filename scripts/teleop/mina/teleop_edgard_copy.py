@@ -67,7 +67,7 @@ DEPTH_MIN_M  = 0.20
 DEPTH_MAX_M  = 0.90
 DEPTH_MID_M  = 0.45    # neutral depth → hand sits at START_Y
 DEPTH_SCALE  = 2.0     # m of sim-Y movement per m of depth change
-TRANS_SCALE  = 2.0     # global translation gain (higher = more movement)
+TRANS_SCALE  = 6.0     # global translation gain (higher = more movement)
 START_Y      = 0.30    # initial sim Y (forward) of the hand proxy — also used as fixed Y
 START_Z      = 0.45    # initial sim Z (height) of the hand proxy
 
@@ -92,8 +92,8 @@ RZ_RY_DECOUPLE = 0.6    # subtract this × Ry from Rz to cancel cross-talk
 MORPH_SCALE_MIN = 0.60
 MORPH_SCALE_MAX = 1.50
 MORPH_PRINT_EVERY_SEC = 1.0  # terminal log period for live morphology
-ARM_RIGHT_GAIN = 1.80        # >1.0 = more sensitive right-arm motion
-ARM_LEFT_GAIN  = 1.80        # >1.0 = more sensitive left-arm motion
+ARM_RIGHT_GAIN = 1.60        # tuned from teleop_edgard.py — 1.60 est plus stable que 1.80
+ARM_LEFT_GAIN  = 1.60        # idem bras gauche
 
 # ── Torso-relative arm control ─────────────────────────────────────────────────
 # True  = bras pilotés en repère torse (épaule→poignet, MediaPipe Pose world)
@@ -105,7 +105,7 @@ USE_TORSO_RELATIVE = True
 # Robot sim:              x=lateral,                 z=up, y=forward
 # Signs à inverser si le mouvement part dans la mauvaise direction.
 _MP_SIGN_X = -1.0   # flip lateral (caméra non miroir)
-_MP_SIGN_Y =  -1.0   # mp.y (up) → robot.z (up) : même sens
+_MP_SIGN_Y =  +1.0   # mp.y (up) → robot.z (up) : même sens (lever bras = robot.z monte)
 _MP_SIGN_Z = -1.0   # mp.z (toward-cam) → robot.y (forward) : sens opposé
 
 # One Euro Filters for wrist angles (1-dim each)
@@ -172,6 +172,31 @@ def _find_hand_by_label(result, label: str):
         if cls.label == label:
             return result.multi_hand_landmarks[i], cls.score
     return None, 0.0
+
+
+def _find_other_hand(result, excluded_label: str):
+    """
+    Return (landmarks, score) for any hand whose label != excluded_label.
+
+    Useful when handedness is unstable: if MediaPipe/ZED flips labels for one hand,
+    we still get a valid "other hand" candidate instead of dropping left-arm IK.
+    """
+    if not result.multi_hand_landmarks or not result.multi_handedness:
+        return None, 0.0
+
+    best_i = None
+    best_score = -1.0
+    for i, hand_class in enumerate(result.multi_handedness):
+        cls = hand_class.classification[0]
+        if cls.label == excluded_label:
+            continue
+        if float(cls.score) > best_score:
+            best_i = i
+            best_score = float(cls.score)
+
+    if best_i is None:
+        return None, 0.0
+    return result.multi_hand_landmarks[best_i], best_score
 
 
 def _dist3(a: np.ndarray, b: np.ndarray) -> float:
@@ -266,21 +291,22 @@ def _init_hand(model: mujoco.MjModel, data: mujoco.MjData,
     return np.zeros(3)
 
 
-def _update(data:       mujoco.MjData,
-            zed:        ZEDCamera,
-            tracker:    StereoHandTracker,
+def _update(data:         mujoco.MjData,
+            zed:          ZEDCamera,
+            tracker:      StereoHandTracker,
             pose_tracker: 'ArmTracker | None',
-            ik:         IKRetargeter,
-            pos_f:      OneEuroFilter,
-            joint_f:    OneEuroFilter,
-            orient_f:   OneEuroFilter,
-            pitch_f:    OneEuroFilter,
-            yaw_f:      OneEuroFilter,
-            mid:        int,
-            arm_ik:     'ArmIKSolver | None' = None,
-            arm_offset: np.ndarray = np.zeros(3),
-            left_arm_ik: 'ArmIKSolver | None' = None,
-            left_pos_f:  'OneEuroFilter | None' = None) -> None:
+            ik:           IKRetargeter,
+            pos_f:        OneEuroFilter,
+            joint_f:      OneEuroFilter,
+            orient_f:     OneEuroFilter,
+            pitch_f:      OneEuroFilter,
+            yaw_f:        OneEuroFilter,
+            mid:          int,
+            arm_ik:       'ArmIKSolver | None' = None,
+            arm_offset:   np.ndarray = np.zeros(3),
+            left_arm_ik:  'ArmIKSolver | None' = None,
+            left_pos_f:   'OneEuroFilter | None' = None,
+            right_torso_f:'OneEuroFilter | None' = None) -> None:
     """
     Single-frame update: capture → detect → retarget → actuate.
 
@@ -291,7 +317,7 @@ def _update(data:       mujoco.MjData,
     global _right_ref_pos, _right_ee_start, _arm_scale_left, _arm_scale_right
     global _robot_reach_left, _robot_reach_right, _robot_shoulder_w
     global _last_morph_print_time
-    global _mp_right_hand_rel_ref, _mp_left_hand_rel_ref
+    global _mp_right_hand_rel_ref, _mp_left_hand_rel_ref, _mp_left_smoothed_rel
     import time as _time
     ik_info = None
     left_ik_info = None
@@ -328,8 +354,11 @@ def _update(data:       mujoco.MjData,
         _right_ee_start = None
         _mp_right_hand_rel_ref = None
         _mp_left_hand_rel_ref  = None
+        _mp_left_smoothed_rel  = None
         if left_pos_f is not None:
             left_pos_f.reset()
+        if right_torso_f is not None:
+            right_torso_f.reset()
         _init_hand(data.model, data, arm_ik, left_arm_ik)
         # print("[RESET] Hand position, fingers & calibration reset (R key)")
 
@@ -356,10 +385,15 @@ def _update(data:       mujoco.MjData,
     # ── Find each hand by handedness label ──────────────────────────────
     lm_target, target_score = _find_hand_by_label(res_l, TARGET_HAND)
     lm_other,  other_score  = _find_hand_by_label(res_l, OTHER_HAND)
+    if lm_other is None:
+        # Fallback robust to handedness flip: pick any non-target hand.
+        lm_other, other_score = _find_other_hand(res_l, TARGET_HAND)
 
     # Also look for hands in right camera (for stereo)
     lm_target_r, _ = _find_hand_by_label(res_r, TARGET_HAND)
     lm_other_r,  _ = _find_hand_by_label(res_r, OTHER_HAND)
+    if lm_other_r is None:
+        lm_other_r, _ = _find_other_hand(res_r, TARGET_HAND)
 
     # ── Target hand (your physical right) must be visible to control ────
     elapsed_since_start = _time.monotonic() - _start_time if _start_time else 0
@@ -409,40 +443,47 @@ def _update(data:       mujoco.MjData,
     _palm_ids = (0, 5, 9, 13, 17)  # wrist, index/middle/ring/pinky MCP
     u_w = sum(lm_l[i].x for i in _palm_ids) / len(_palm_ids) * w
     v_w = sum(lm_l[i].y for i in _palm_ids) / len(_palm_ids) * h
-    sim_x = (u_w - cam.cx) / cam.fx * START_Y * TRANS_SCALE
+    sim_x = -(u_w - cam.cx) / cam.fx * START_Y * TRANS_SCALE
     sim_z =  START_Z + (-(v_w - cam.cy) / cam.fy * START_Y) * TRANS_SCALE
 
-    # ── Depth axis (sim Y): stereo triangulation or fixed ─────────────────
+    # ── Depth axis (sim Y): ZED point cloud at palm center ────────────────
     sim_y      = START_Y
-    depth_cm   = None          # None = no stereo depth available
-    hud_mode   = "MONO [L]"   # displayed mode label
-    hud_col    = (0, 165, 255) # orange = mono
+    depth_cm   = None
+    hud_mode   = "ZED DEPTH"
+    hud_col    = (0, 220, 0)   # green = ZED depth active
     hud_detail = ""
 
-    if STEREO_DEPTH and lm_target_r is not None:
-        lm_r = lm_target_r.landmark
-        py_l = int(lm_l[0].y * h)
-        py_r = int(lm_r[0].y * h)
-        valid, epi_err = geo.check_epipolar_constraint(
-            py_l, py_r, tolerance_px=EPIPOLAR_TOL)
-
-        if valid:
-            p3d = geo.stereo_hand_3d(lm_l, lm_r, w, h,
-                                      depth_min_m=DEPTH_MIN_M,
-                                      depth_max_m=DEPTH_MAX_M)
-            if p3d is not None:
-                x_m, y_m, z_m = p3d
-                sim_x = -x_m * TRANS_SCALE
-                sim_y = START_Y + (DEPTH_MID_M - z_m) * DEPTH_SCALE * TRANS_SCALE
-                sim_z = START_Z + (-y_m) * TRANS_SCALE
-                depth_cm = z_m * 100
-                hud_mode   = "STEREO [L+R]"
-                hud_col    = (0, 220, 0)
-                hud_detail = f"epi={epi_err:.0f}px"
+    pc = zed.get_point_cloud()
+    if pc is not None:
+        try:
+            import pyzed.sl as sl
+            px_pc = int(np.clip(u_w, 0, w - 1))
+            py_pc = int(np.clip(v_w, 0, h - 1))
+            err_pc, pc_val = pc.get_value(px_pc, py_pc)
+            z_m = float(pc_val[2])
+            if (err_pc == sl.ERROR_CODE.SUCCESS and
+                    not np.isnan(z_m) and
+                    DEPTH_MIN_M < z_m < DEPTH_MAX_M):
+                # ZED RIGHT_HANDED_Y_UP: Z = toward camera (depth)
+                # ZED X = right, Y = up → recompute sim_x/sim_z from 3D
+                x_m = float(pc_val[0])
+                y_m = float(pc_val[1])
+                sim_x  = -x_m * TRANS_SCALE
+                sim_y  = START_Y + (DEPTH_MID_M - z_m) * DEPTH_SCALE * TRANS_SCALE
+                sim_z  = START_Z + (-y_m) * TRANS_SCALE
+                depth_cm   = z_m * 100
+                hud_detail = f"z={z_m:.2f}m"
             else:
-                hud_detail = f"bad disparity epi={epi_err:.0f}px"
-        else:
-            hud_detail = f"epi REJECTED err={epi_err:.0f}px"
+                hud_mode   = "ZED NO DEPTH"
+                hud_col    = (0, 165, 255)
+                hud_detail = f"z={z_m:.2f}m (hors plage)" if not np.isnan(z_m) else "NaN"
+        except Exception as e:
+            hud_mode   = "ZED ERR"
+            hud_col    = (0, 0, 255)
+            hud_detail = str(e)
+    else:
+        hud_mode = "MONO [L]"
+        hud_col  = (0, 165, 255)
 
     # ── Compute raw wrist angles ────────────────────────────────────────
     idx_mcp  = lm_l[5]
@@ -479,9 +520,12 @@ def _update(data:       mujoco.MjData,
         mujoco.mj_forward(data.model, data)
         _right_ee_start = data.xpos[arm_ik.ee_body_id].copy() if arm_ik is not None else None
 
-        # Capture référence torso-relative (bras droit)
+        # Capture référence torso-relative (bras droit + gauche)
         _mp_right_hand_rel_ref = None   # sera capturé au premier frame valide
         _mp_left_hand_rel_ref  = None   # idem bras gauche
+        _mp_left_smoothed_rel  = None   # reset du signal filtré sensor-space gauche
+        if right_torso_f is not None:
+            right_torso_f.reset()
 
         morph = _pose_morphology(pose_res)
         if (morph is not None and
@@ -588,10 +632,12 @@ def _update(data:       mujoco.MjData,
                 rsh = np.array([plm[12].x, plm[12].y, plm[12].z])
                 rwr = np.array([plm[16].x, plm[16].y, plm[16].z])
                 hand_rel = _mp_world_to_robot(rwr - rsh)
+                # Filtre en espace capteur (même pipeline que teleop_edgard.py)
+                hand_rel_f = right_torso_f(hand_rel) if right_torso_f is not None else hand_rel
                 if _mp_right_hand_rel_ref is None:
-                    _mp_right_hand_rel_ref = hand_rel.copy()
+                    _mp_right_hand_rel_ref = hand_rel_f.copy()
                     # print("[CALIB] Référence torse bras droit capturée.")
-                delta_torso = (hand_rel - _mp_right_hand_rel_ref) * _arm_scale_right * ARM_RIGHT_GAIN
+                delta_torso = (hand_rel_f - _mp_right_hand_rel_ref) * _arm_scale_right * ARM_RIGHT_GAIN
                 arm_target_pos = _right_ee_start + delta_torso
             elif _right_ref_pos is not None and _right_ee_start is not None:
                 # Fallback : repère monde (pixel projection)
@@ -613,41 +659,57 @@ def _update(data:       mujoco.MjData,
 
     # ── Left arm IK ──────────────────────────────────────────────────────
     if left_arm_ik is not None:
-        # ── Torso-relative (USE_TORSO_RELATIVE=True) ────────────────────
+        # Try torso-relative path first (ZED BODY_38 left shoulder + wrist)
+        _torso_left_ok = False
         if (USE_TORSO_RELATIVE
                 and pose_res is not None
                 and pose_res.pose_world_landmarks is not None):
             plm = pose_res.pose_world_landmarks.landmark
             lsh = np.array([plm[11].x, plm[11].y, plm[11].z])
             lwr = np.array([plm[15].x, plm[15].y, plm[15].z])
-            hand_rel_l = _mp_world_to_robot(lwr - lsh)
 
-            if _left_calib_flag:
-                _mp_left_hand_rel_ref = hand_rel_l.copy()
-                mujoco.mj_forward(data.model, data)
-                _left_ee_start = data.xpos[left_arm_ik.ee_body_id].copy()
-                _last_left_target = None
+            # Only use this path if both shoulder and wrist are valid (not NaN)
+            if not (np.any(np.isnan(lsh)) or np.any(np.isnan(lwr))):
+                _torso_left_ok = True
+                hand_rel_l = _mp_world_to_robot(lwr - lsh)
+
+                # ── Pipeline identique à teleop_edgard.py ──────────────────
+                # 1. Filtre en espace capteur (sensor-space first)
                 if left_pos_f is not None:
-                    left_pos_f.reset()
-                _left_calib_flag = False
-                # print("[CALIB] Référence torse bras gauche capturée.")
+                    hand_rel_l_f = left_pos_f(hand_rel_l)
+                else:
+                    hand_rel_l_f = hand_rel_l.copy()
 
-            if _mp_left_hand_rel_ref is not None and _left_ee_start is not None:
-                delta_l = (hand_rel_l - _mp_left_hand_rel_ref) * _arm_scale_left * ARM_LEFT_GAIN
-                target_lh = _left_ee_start + delta_l
-                if left_pos_f is not None:
-                    target_lh = left_pos_f(target_lh)
-                if _last_left_target is not None:
-                    delta_lt = target_lh - _last_left_target
-                    dist_lt = np.linalg.norm(delta_lt)
-                    if dist_lt > MOCAP_MAX_STEP:
-                        target_lh = _last_left_target + delta_lt * (MOCAP_MAX_STEP / dist_lt)
-                _last_left_target = target_lh.copy()
-                no_orient = np.array([1.0, 0.0, 0.0, 0.0])
-                left_ik_info = left_arm_ik.solve(data.model, data, target_lh, no_orient)
+                # 2. MOCAP_MAX_STEP sur le signal filtré (pas sur la cible finale)
+                if _mp_left_smoothed_rel is not None:
+                    d_sens = hand_rel_l_f - _mp_left_smoothed_rel
+                    dist_sens = np.linalg.norm(d_sens)
+                    if dist_sens > MOCAP_MAX_STEP:
+                        hand_rel_l_f = _mp_left_smoothed_rel + d_sens * (MOCAP_MAX_STEP / dist_sens)
+                _mp_left_smoothed_rel = hand_rel_l_f.copy()
 
-        # ── Fallback pixel-based (USE_TORSO_RELATIVE=False) ─────────────
-        elif lm_other is not None:
+                if _left_calib_flag:
+                    # Capture la ref sur le signal filtré (delta=0 à t=0, comme edgard.py)
+                    _mp_left_hand_rel_ref = hand_rel_l_f.copy()
+                    _mp_left_smoothed_rel = hand_rel_l_f.copy()
+                    mujoco.mj_forward(data.model, data)
+                    _left_ee_start = data.xpos[left_arm_ik.ee_body_id].copy()
+                    _last_left_target = None
+                    if left_pos_f is not None:
+                        left_pos_f.reset()
+                    _left_calib_flag = False
+
+                if _mp_left_hand_rel_ref is not None and _left_ee_start is not None:
+                    # 3. Delta × gain → target IK (sans re-filtrage ni re-clamp)
+                    delta_l = (_mp_left_smoothed_rel - _mp_left_hand_rel_ref) * _arm_scale_left * ARM_LEFT_GAIN
+                    target_lh = _left_ee_start + delta_l
+                    _last_left_target = target_lh.copy()
+                    no_orient = np.array([1.0, 0.0, 0.0, 0.0])
+                    left_ik_info = left_arm_ik.solve(data.model, data, target_lh, no_orient)
+
+        # ── Fallback: MediaPipe left hand landmarks (pixel-based) ────────
+        # Used when torso-relative is disabled or ZED left wrist is NaN.
+        if not _torso_left_ok and lm_other is not None:
             lm_left = lm_other.landmark
             cam = geo.ZED2I
 
@@ -655,31 +717,34 @@ def _update(data:       mujoco.MjData,
             u_lh = sum(lm_left[i].x for i in _palm_ids) / len(_palm_ids) * w
             v_lh = sum(lm_left[i].y for i in _palm_ids) / len(_palm_ids) * h
 
-            lh_x = (u_lh - cam.cx) / cam.fx * START_Y * TRANS_SCALE
+            lh_x = -(u_lh - cam.cx) / cam.fx * START_Y * TRANS_SCALE
             lh_z = START_Z + (-(v_lh - cam.cy) / cam.fy * START_Y) * TRANS_SCALE
             lh_y = START_Y
 
             lh_span = np.hypot(lm_left[9].x * w - lm_left[0].x * w,
                                lm_left[9].y * h - lm_left[0].y * h)
 
-            stereo_ok = False
-            if STEREO_DEPTH and lm_other_r is not None:
-                lm_lr = lm_other_r.landmark
-                py_l = int(lm_left[0].y * h)
-                py_r = int(lm_lr[0].y * h)
-                valid, _ = geo.check_epipolar_constraint(py_l, py_r, tolerance_px=EPIPOLAR_TOL)
-                if valid:
-                    p3d = geo.stereo_hand_3d(lm_left, lm_lr, w, h,
-                                              depth_min_m=DEPTH_MIN_M,
-                                              depth_max_m=DEPTH_MAX_M)
-                    if p3d is not None:
-                        x_m, y_m, z_m = p3d
-                        lh_x = -x_m * TRANS_SCALE
-                        lh_y = START_Y + (DEPTH_MID_M - z_m) * DEPTH_SCALE * TRANS_SCALE
-                        lh_z = START_Z + (-y_m) * TRANS_SCALE
-                        stereo_ok = True
+            # ZED point cloud depth for left hand
+            depth_ok = False
+            pc = zed.get_point_cloud()
+            if pc is not None:
+                try:
+                    import pyzed.sl as sl
+                    px_lh = int(np.clip(u_lh, 0, w - 1))
+                    py_lh = int(np.clip(v_lh, 0, h - 1))
+                    err_lh, pc_lh = pc.get_value(px_lh, py_lh)
+                    z_lh = float(pc_lh[2])
+                    if (err_lh == sl.ERROR_CODE.SUCCESS and
+                            not np.isnan(z_lh) and
+                            DEPTH_MIN_M < z_lh < DEPTH_MAX_M):
+                        lh_x = -float(pc_lh[0]) * TRANS_SCALE
+                        lh_y = START_Y + (DEPTH_MID_M - z_lh) * DEPTH_SCALE * TRANS_SCALE
+                        lh_z = START_Z + (-float(pc_lh[1])) * TRANS_SCALE
+                        depth_ok = True
+                except Exception:
+                    pass
 
-            if not stereo_ok and _left_mono_ref_span is not None and lh_span > 10:
+            if not depth_ok and _left_mono_ref_span is not None and lh_span > 10:
                 mono_depth_m = DEPTH_MID_M * _left_mono_ref_span / lh_span
                 mono_depth_m = float(np.clip(mono_depth_m, DEPTH_MIN_M, DEPTH_MAX_M))
                 lh_y = START_Y + (DEPTH_MID_M - mono_depth_m) * DEPTH_SCALE * TRANS_SCALE
@@ -705,8 +770,9 @@ def _update(data:       mujoco.MjData,
                 if _last_left_target is not None:
                     delta_lt = target_lh - _last_left_target
                     dist_lt = np.linalg.norm(delta_lt)
-                    if dist_lt > MOCAP_MAX_STEP:
-                        target_lh = _last_left_target + delta_lt * (MOCAP_MAX_STEP / dist_lt)
+                    left_max_step = MOCAP_MAX_STEP * _arm_scale_left * ARM_LEFT_GAIN
+                    if dist_lt > left_max_step:
+                        target_lh = _last_left_target + delta_lt * (left_max_step / dist_lt)
                 _last_left_target = target_lh.copy()
                 no_orient = np.array([1.0, 0.0, 0.0, 0.0])
                 left_ik_info = left_arm_ik.solve(data.model, data, target_lh, no_orient)
@@ -850,6 +916,7 @@ _right_ee_start = None
 # Torso-relative calibration references (pose world coords, shoulder→wrist)
 _mp_right_hand_rel_ref = None   # vecteur de référence épaule droite → poignet droit
 _mp_left_hand_rel_ref  = None   # vecteur de référence épaule gauche → poignet gauche
+_mp_left_smoothed_rel  = None   # signal bras gauche filtré en espace capteur (MOCAP_MAX_STEP)
 
 # Morphological calibration state (human -> robot scaling)
 _arm_scale_left = 1.0
@@ -860,7 +927,7 @@ _robot_shoulder_w = None
 _last_morph_print_time = 0.0
 
 # Auto-calibration timer (seconds after viewer opens)
-AUTO_CALIB_SEC = 5.0
+AUTO_CALIB_SEC = 10
 _start_time = None      # set once in main()
 
 
@@ -902,8 +969,8 @@ def main():
     # Pass y_offset so vertical alignment is ready when STEREO_DEPTH is re-enabled.
     zed     = ZEDCamera(camera_id=CAMERA_ID,
                         y_offset=geo.Y_OFFSET_PX if STEREO_DEPTH else 0)
-    tracker = StereoHandTracker()
-    pose_tracker = ArmTracker()
+    tracker      = StereoHandTracker(zed)
+    pose_tracker = ArmTracker(zed)
 
     # Physics
     model = mujoco.MjModel.from_xml_path(_SCENE_XML)
@@ -917,12 +984,14 @@ def main():
     ik          = None
     arm_ik      = ArmIKSolver(model, side="right")
     left_arm_ik = ArmIKSolver(model, side="left")
-    pos_f       = OneEuroFilter(POS_FREQ,    min_cutoff=POS_MC,    beta=POS_BETA)
-    joint_f     = OneEuroFilter(JOINT_FREQ,  min_cutoff=JOINT_MC,  beta=JOINT_BETA)
-    orient_f    = OneEuroFilter(WRIST_FREQ, min_cutoff=WRIST_MC, beta=WRIST_BETA)
-    pitch_f     = OneEuroFilter(WRIST_FREQ, min_cutoff=WRIST_MC, beta=WRIST_BETA)
-    yaw_f       = OneEuroFilter(WRIST_FREQ, min_cutoff=WRIST_MC, beta=WRIST_BETA)
-    left_pos_f  = OneEuroFilter(POS_FREQ, min_cutoff=POS_MC, beta=POS_BETA)
+    pos_f         = OneEuroFilter(POS_FREQ,   min_cutoff=POS_MC,   beta=POS_BETA)
+    joint_f       = OneEuroFilter(JOINT_FREQ, min_cutoff=JOINT_MC, beta=JOINT_BETA)
+    orient_f      = OneEuroFilter(WRIST_FREQ, min_cutoff=WRIST_MC, beta=WRIST_BETA)
+    pitch_f       = OneEuroFilter(WRIST_FREQ, min_cutoff=WRIST_MC, beta=WRIST_BETA)
+    yaw_f         = OneEuroFilter(WRIST_FREQ, min_cutoff=WRIST_MC, beta=WRIST_BETA)
+    left_pos_f    = OneEuroFilter(POS_FREQ,   min_cutoff=POS_MC,   beta=POS_BETA)
+    # Filtre dédié pour le bras droit en repère torse (sensor-space, comme edgard.py)
+    right_torso_f = OneEuroFilter(POS_FREQ,   min_cutoff=POS_MC,   beta=POS_BETA)
 
     # Spawn hand + arms at rest position
     arm_offset = _init_hand(model, data, arm_ik, left_arm_ik)
@@ -968,7 +1037,7 @@ def main():
     with mujoco.viewer.launch_passive(model, data, key_callback=_key_callback) as v:
         while v.is_running():
             _update(data, zed, tracker, pose_tracker, ik, pos_f, joint_f, orient_f, pitch_f, yaw_f,
-                    mid, arm_ik, arm_offset, left_arm_ik, left_pos_f)
+                    mid, arm_ik, arm_offset, left_arm_ik, left_pos_f, right_torso_f)
 
             for _ in range(N_SUBSTEPS):
                 mujoco.mj_step(model, data)

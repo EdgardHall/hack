@@ -48,7 +48,7 @@ from berkeley_humanoid_lite_lowlevel.policy.rl_controller import RlController
 from berkeley_humanoid_lite.environments import MujocoSimulator, Cfg
 
 # ── Constantes tunable ────────────────────────────────────────────────────────
-CAMERA_ID    = 0
+CAMERA_ID    = 4
 STEREO_DEPTH = True
 SHOW_CAMERA  = True
 
@@ -60,7 +60,7 @@ POS_MC   = 0.5    # était 0.8 → moins de lag
 POS_BETA = 0.02   # était 0.005 → meilleure réactivité aux mouvements rapides
 
 # Workspace legacy (TRANS_SCALE, START_Y/Z utilisés pour fallback pixel)
-TRANS_SCALE  = 2.0
+TRANS_SCALE  = 6.0
 START_Y      = 0.30
 START_Z      = 0.45
 EPIPOLAR_TOL = 40
@@ -654,23 +654,28 @@ def _update(robot:        TeleopMujocoSimulator,
     _palm_ids = (0, 5, 9, 13, 17)
     u_w = sum(lm_l[i].x for i in _palm_ids) / len(_palm_ids) * w
     v_w = sum(lm_l[i].y for i in _palm_ids) / len(_palm_ids) * h
-    sim_x = (u_w - cam.cx) / cam.fx * START_Y * TRANS_SCALE
+    sim_x = -(u_w - cam.cx) / cam.fx * START_Y * TRANS_SCALE
     sim_z =  START_Z + (-(v_w - cam.cy) / cam.fy * START_Y) * TRANS_SCALE
     sim_y = START_Y
 
-    if STEREO_DEPTH and lm_target_r is not None:
-        lm_r = lm_target_r.landmark
-        py_l = int(lm_l[0].y * h)
-        py_r = int(lm_r[0].y * h)
-        valid, _ = geo.check_epipolar_constraint(py_l, py_r, tolerance_px=EPIPOLAR_TOL)
-        if valid:
-            p3d = geo.stereo_hand_3d(lm_l, lm_r, w, h,
-                                     depth_min_m=DEPTH_MIN_M, depth_max_m=DEPTH_MAX_M)
-            if p3d is not None:
-                x_m, y_m, z_m = p3d
+    pc = zed.get_point_cloud()
+    if pc is not None:
+        try:
+            import pyzed.sl as sl
+            px_pc = int(np.clip(u_w, 0, w - 1))
+            py_pc = int(np.clip(v_w, 0, h - 1))
+            err_pc, pc_val = pc.get_value(px_pc, py_pc)
+            z_m = float(pc_val[2])
+            if (err_pc == sl.ERROR_CODE.SUCCESS and
+                    not np.isnan(z_m) and
+                    DEPTH_MIN_M < z_m < DEPTH_MAX_M):
+                x_m = float(pc_val[0])
+                y_m = float(pc_val[1])
                 sim_x = -x_m * TRANS_SCALE
                 sim_y = START_Y + (DEPTH_MID_M - z_m) * DEPTH_SCALE * TRANS_SCALE
                 sim_z = START_Z + (-y_m) * TRANS_SCALE
+        except Exception:
+            pass
 
     # ── Auto-calibration ─────────────────────────────────────────────────
     auto_trigger = (_wrist_ref_angle is None and elapsed_since_start >= AUTO_CALIB_SEC)
