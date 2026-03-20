@@ -118,7 +118,7 @@ WRIST_BETA     = 0.01
 HOLD_POSE_SEC  = 1.0   # seconds to hold last pose before resetting
 
 # Rest orientation of the hand (unchanged from last push)
-BASE_QUAT = np.array([-0.7071, 0.7071, 0.0, 0.0])  # Rx(180°) + Rx(+90°) en body frame
+BASE_QUAT = np.array([-0.5, 0.5, -0.5, 0.5])  # précédent + Ry(+90°) en body frame
 
 # ── Handedness filter ─────────────────────────────────────────────────────────────────────
 # ZED is a non-mirrored camera: your RIGHT hand appears on the LEFT side of the
@@ -198,6 +198,35 @@ def _find_other_hand(result, excluded_label: str):
     if best_i is None:
         return None, 0.0
     return result.multi_hand_landmarks[best_i], best_score
+
+
+def _find_closest_hand_to_ref(result, ref_u: float, ref_v: float, w: int, h: int):
+    """
+    Return (landmarks, score) for the hand whose wrist is closest
+    to a reference pixel location.
+
+    This keeps continuity when handedness labels temporarily flip
+    during occlusions or fast motion.
+    """
+    if not result.multi_hand_landmarks or not result.multi_handedness:
+        return None, 0.0
+
+    best_i = None
+    best_d2 = float("inf")
+    for i, lms in enumerate(result.multi_hand_landmarks):
+        wr = lms.landmark[0]  # wrist
+        u = float(wr.x) * w
+        v = float(wr.y) * h
+        d2 = (u - ref_u) ** 2 + (v - ref_v) ** 2
+        if d2 < best_d2:
+            best_d2 = d2
+            best_i = i
+
+    if best_i is None:
+        return None, 0.0
+
+    score = float(result.multi_handedness[best_i].classification[0].score)
+    return result.multi_hand_landmarks[best_i], score
 
 
 def _dist3(a: np.ndarray, b: np.ndarray) -> float:
@@ -333,6 +362,7 @@ def _update(data:         mujoco.MjData,
     global _robot_reach_left, _robot_reach_right, _robot_shoulder_w
     global _last_morph_print_time
     global _mp_right_hand_rel_ref, _mp_left_hand_rel_ref, _mp_left_smoothed_rel
+    global _last_target_wrist_uv
     import time as _time
     ik_info = None
     left_ik_info = None
@@ -368,6 +398,7 @@ def _update(data:         mujoco.MjData,
         _left_mono_ref_span = None
         _right_ref_pos = None
         _right_ee_start = None
+        _last_target_wrist_uv = None
         _mp_right_hand_rel_ref = None
         _mp_left_hand_rel_ref  = None
         _mp_left_smoothed_rel  = None
@@ -404,6 +435,10 @@ def _update(data:         mujoco.MjData,
     if lm_other is None:
         # Fallback robust to handedness flip: pick any non-target hand.
         lm_other, other_score = _find_other_hand(res_l, TARGET_HAND)
+    if lm_target is None and _last_target_wrist_uv is not None:
+        # If label flips under occlusion, recover target hand by continuity.
+        ref_u, ref_v = _last_target_wrist_uv
+        lm_target, target_score = _find_closest_hand_to_ref(res_l, ref_u, ref_v, w, h)
 
     # Also look for hands in right camera (for stereo)
     lm_target_r, _ = _find_hand_by_label(res_r, TARGET_HAND)
@@ -417,15 +452,42 @@ def _update(data:         mujoco.MjData,
     if lm_target is None:
         elapsed = _time.monotonic() - _last_hand_time
         holding = elapsed < HOLD_POSE_SEC and _last_hand_time > 0
+        pose_fallback = False
 
-        if not holding:
+        # Occlusion fallback: keep right arm control from torso-relative pose
+        # while hand landmarks are temporarily missing.
+        if (USE_TORSO_RELATIVE
+                and arm_ik is not None
+                and _wrist_ref_angle is not None
+                and pose_res is not None
+                and pose_res.pose_world_landmarks is not None
+                and _right_ee_start is not None):
+            plm = pose_res.pose_world_landmarks.landmark
+            rsh = np.array([plm[12].x, plm[12].y, plm[12].z])
+            rwr = np.array([plm[16].x, plm[16].y, plm[16].z])
+            if not (np.any(np.isnan(rsh)) or np.any(np.isnan(rwr))):
+                hand_rel = _mp_world_to_robot(rwr - rsh)
+                hand_rel_f = right_torso_f(hand_rel) if right_torso_f is not None else hand_rel
+                if _mp_right_hand_rel_ref is None:
+                    _mp_right_hand_rel_ref = hand_rel_f.copy()
+                delta_torso = (hand_rel_f - _mp_right_hand_rel_ref) * _arm_scale_right * ARM_RIGHT_GAIN
+                arm_target_pos = _right_ee_start + delta_torso
+                q_keep = data.mocap_quat[mid].copy()
+                ik_info = arm_ik.solve(data.model, data, arm_target_pos, q_keep)
+                pose_fallback = True
+
+        if not holding and not pose_fallback:
             orient_f.reset()
             pitch_f.reset()
             yaw_f.reset()
             data.mocap_quat[mid] = BASE_QUAT.copy()
 
-        hold_label = f"HOLD {HOLD_POSE_SEC - elapsed:.1f}s" if holding else "NO HAND"
-        hold_col   = (0, 200, 255) if holding else (0, 0, 255)
+        if pose_fallback:
+            hold_label = "OCCLUSION: POSE FALLBACK"
+            hold_col = (0, 220, 0)
+        else:
+            hold_label = f"HOLD {HOLD_POSE_SEC - elapsed:.1f}s" if holding else "NO HAND"
+            hold_col   = (0, 200, 255) if holding else (0, 0, 255)
         if SHOW_CAMERA:
             h_no, w_no, _ = frame_l.shape
             cv2.putText(frame_l, f"R.hand: {hold_label}", (20, 40),
@@ -451,6 +513,7 @@ def _update(data:         mujoco.MjData,
         return
 
     _last_hand_time = _time.monotonic()
+    _last_target_wrist_uv = (float(lm_target.landmark[0].x) * w, float(lm_target.landmark[0].y) * h)
 
     lm_l = lm_target.landmark
     cam   = geo.ZED2I
@@ -622,11 +685,15 @@ def _update(data:         mujoco.MjData,
 
         # Incremental rotation: small per-axis quats applied to BASE_QUAT
         # in the body-local frame (avoids gimbal lock)
-        half_x = wrist_x / 2.0
+        # BASE_QUAT = [-0.5, 0.5, -0.5, 0.5]:
+        #   dq_x  → visual body-Rz  (body local Z axis)
+        #   -dq_y → visual body-Rx  (body local X axis)
+        #   -dq_z → visual body-Ry  (body local Y axis)
+        half_x = wrist_z / 2.0          # roll  → visual Rz (body local Z)
         dq_x = np.array([np.cos(half_x), np.sin(half_x), 0.0, 0.0])
-        half_y = wrist_z / 2.0
+        half_y = -wrist_x / 2.0         # pitch → visual Rx (body local X)
         dq_y = np.array([np.cos(half_y), 0.0, np.sin(half_y), 0.0])
-        half_z = wrist_y / 2.0
+        half_z = -wrist_y / 2.0         # yaw   → visual Ry (body local Y)
         dq_z = np.array([np.cos(half_z), 0.0, 0.0, np.sin(half_z)])
         # Apply in body-local frame: BASE * dq_x * dq_y * dq_z
         q = _quat_mul(BASE_QUAT, dq_x)
@@ -675,7 +742,7 @@ def _update(data:         mujoco.MjData,
             data.ctrl[:n_hand] = q_smooth
 
     # ── Left hand Inspire: position + finger retargeting ─────────────────
-    if mid_l is not None and lm_other is not None:
+    if mid_l is not None and lm_other is not None and _wrist_ref_angle is not None:
         lm_other_l = lm_other.landmark
         cam = geo.ZED2I
 
@@ -964,6 +1031,7 @@ _last_left_target = None
 _left_mono_ref_span = None   # palm length in pixels at calibration (for mono depth)
 _right_ref_pos = None
 _right_ee_start = None
+_last_target_wrist_uv = None
 
 # Torso-relative calibration references (pose world coords, shoulder→wrist)
 _mp_right_hand_rel_ref = None   # vecteur de référence épaule droite → poignet droit

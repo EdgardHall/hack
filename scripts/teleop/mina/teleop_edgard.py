@@ -37,7 +37,7 @@ from robots.leap_hand.ik_retargeting     import IKRetargeter, palm_quat
 from robots.leap_hand.arm_ik             import ArmIKSolver
 
 # ── Tunable constants ─────────────────────────────────────────────────────────
-CAMERA_ID    = 4       # 0 = webcam / seule caméra détectée. Mettre 1 quand la ZED est branchée.
+CAMERA_ID    = 0       # 0 = webcam / seule caméra détectée. Mettre 1 quand la ZED est branchée.
 N_SUBSTEPS   = 16       # lighter physics load for better FPS/thermals
 
 # ── Mode toggle ───────────────────────────────────────────────────────────────
@@ -67,7 +67,7 @@ DEPTH_MIN_M  = 0.20
 DEPTH_MAX_M  = 0.90
 DEPTH_MID_M  = 0.45    # neutral depth → hand sits at START_Y
 DEPTH_SCALE  = 2.0     # m of sim-Y movement per m of depth change
-TRANS_SCALE  = 6.0     # global translation gain (higher = more movement)
+TRANS_SCALE  = 2.0     # global translation gain (higher = more movement)
 START_Y      = 0.30    # initial sim Y (forward) of the hand proxy — also used as fixed Y
 START_Z      = 0.45    # initial sim Z (height) of the hand proxy
 
@@ -372,47 +372,40 @@ def _update(data:       mujoco.MjData,
     _palm_ids = (0, 5, 9, 13, 17)  # wrist, index/middle/ring/pinky MCP
     u_w = sum(lm_l[i].x for i in _palm_ids) / len(_palm_ids) * w
     v_w = sum(lm_l[i].y for i in _palm_ids) / len(_palm_ids) * h
-    sim_x = -(u_w - cam.cx) / cam.fx * START_Y * TRANS_SCALE
+    sim_x = (u_w - cam.cx) / cam.fx * START_Y * TRANS_SCALE
     sim_z =  START_Z + (-(v_w - cam.cy) / cam.fy * START_Y) * TRANS_SCALE
 
-    # ── Depth axis (sim Y): ZED point cloud at palm center ────────────────
+    # ── Depth axis (sim Y): stereo triangulation or fixed ─────────────────
     sim_y      = START_Y
-    depth_cm   = None
-    hud_mode   = "ZED DEPTH"
-    hud_col    = (0, 220, 0)   # green = ZED depth active
+    depth_cm   = None          # None = no stereo depth available
+    hud_mode   = "MONO [L]"   # displayed mode label
+    hud_col    = (0, 165, 255) # orange = mono
     hud_detail = ""
 
-    pc = zed.get_point_cloud()
-    if pc is not None:
-        try:
-            import pyzed.sl as sl
-            px_pc = int(np.clip(u_w, 0, w - 1))
-            py_pc = int(np.clip(v_w, 0, h - 1))
-            err_pc, pc_val = pc.get_value(px_pc, py_pc)
-            z_m = float(pc_val[2])
-            if (err_pc == sl.ERROR_CODE.SUCCESS and
-                    not np.isnan(z_m) and
-                    DEPTH_MIN_M < z_m < DEPTH_MAX_M):
-                # ZED RIGHT_HANDED_Y_UP: Z = toward camera (depth)
-                # ZED X = right, Y = up → recompute sim_x/sim_z from 3D
-                x_m = float(pc_val[0])
-                y_m = float(pc_val[1])
-                sim_x  = -x_m * TRANS_SCALE
-                sim_y  = START_Y + (DEPTH_MID_M - z_m) * DEPTH_SCALE * TRANS_SCALE
-                sim_z  = START_Z + (-y_m) * TRANS_SCALE
-                depth_cm   = z_m * 100
-                hud_detail = f"z={z_m:.2f}m"
+    if STEREO_DEPTH and lm_target_r is not None:
+        lm_r = lm_target_r.landmark
+        py_l = int(lm_l[0].y * h)
+        py_r = int(lm_r[0].y * h)
+        valid, epi_err = geo.check_epipolar_constraint(
+            py_l, py_r, tolerance_px=EPIPOLAR_TOL)
+
+        if valid:
+            p3d = geo.stereo_hand_3d(lm_l, lm_r, w, h,
+                                      depth_min_m=DEPTH_MIN_M,
+                                      depth_max_m=DEPTH_MAX_M)
+            if p3d is not None:
+                x_m, y_m, z_m = p3d
+                sim_x = -x_m * TRANS_SCALE
+                sim_y = START_Y + (DEPTH_MID_M - z_m) * DEPTH_SCALE * TRANS_SCALE
+                sim_z = START_Z + (-y_m) * TRANS_SCALE
+                depth_cm = z_m * 100
+                hud_mode   = "STEREO [L+R]"
+                hud_col    = (0, 220, 0)
+                hud_detail = f"epi={epi_err:.0f}px"
             else:
-                hud_mode   = "ZED NO DEPTH"
-                hud_col    = (0, 165, 255)
-                hud_detail = f"z={z_m:.2f}m (hors plage)" if not np.isnan(z_m) else "NaN"
-        except Exception as e:
-            hud_mode   = "ZED ERR"
-            hud_col    = (0, 0, 255)
-            hud_detail = str(e)
-    else:
-        hud_mode = "MONO [L]"
-        hud_col  = (0, 165, 255)
+                hud_detail = f"bad disparity epi={epi_err:.0f}px"
+        else:
+            hud_detail = f"epi REJECTED err={epi_err:.0f}px"
 
     # ── Compute raw wrist angles ────────────────────────────────────────
     idx_mcp  = lm_l[5]
@@ -490,7 +483,7 @@ def _update(data:       mujoco.MjData,
             delta = 0.0
         else:
             delta = np.sign(delta) * (abs(delta) - WRIST_DZ_RZ)
-        wrist_z = float(np.clip(delta * WRIST_SCALE * 0.9, -WRIST_MAX_RAD, WRIST_MAX_RAD))
+        wrist_z = float(np.clip(-delta * WRIST_SCALE * 0.9, -WRIST_MAX_RAD, WRIST_MAX_RAD))
 
         # Pitch (Rx)
         delta_p = (raw_pitch - _pitch_ref_angle + np.pi) % (2 * np.pi) - np.pi
@@ -501,7 +494,7 @@ def _update(data:       mujoco.MjData,
             delta_p = 0.0
         else:
             delta_p = np.sign(delta_p) * (abs(delta_p) - WRIST_DZ_RX)
-        wrist_x = float(np.clip(-delta_p * WRIST_SCALE * 5.0, -WRIST_MAX_RAD, WRIST_MAX_RAD))
+        wrist_x = float(np.clip(delta_p * WRIST_SCALE * 5.0, -WRIST_MAX_RAD, WRIST_MAX_RAD))
 
         # Yaw (Ry) — boost positive side to compensate MediaPipe .z asymmetry
         delta_y = (raw_yaw - _yaw_ref_angle + np.pi) % (2 * np.pi) - np.pi
@@ -528,11 +521,11 @@ def _update(data:       mujoco.MjData,
 
         # Incremental rotation: small per-axis quats applied to BASE_QUAT
         # in the body-local frame (avoids gimbal lock)
-        half_x = wrist_x / 2.0
+        half_x = wrist_z / 2.0
         dq_x = np.array([np.cos(half_x), np.sin(half_x), 0.0, 0.0])
-        half_y = wrist_z / 2.0
+        half_y = wrist_y / 2.0
         dq_y = np.array([np.cos(half_y), 0.0, np.sin(half_y), 0.0])
-        half_z = wrist_y / 2.0
+        half_z = wrist_x / 2.0
         dq_z = np.array([np.cos(half_z), 0.0, 0.0, np.sin(half_z)])
         # Apply in body-local frame: BASE * dq_x * dq_y * dq_z
         q = _quat_mul(BASE_QUAT, dq_x)
@@ -561,7 +554,7 @@ def _update(data:       mujoco.MjData,
         data.ctrl[:n_leap] = q_smooth
 
     # ── Left arm IK: physical left hand drives the left arm ──────────────
-    # Pipeline mirrors the right arm exactly:
+    # Pipeline mirrors right arm exactly:
     #   raw_pos → filter (sensor space) → clamp MOCAP_MAX_STEP → delta × gain → IK
     if left_arm_ik is not None and lm_other is not None:
         lm_left = lm_other.landmark
@@ -571,15 +564,16 @@ def _update(data:       mujoco.MjData,
         u_lh = sum(lm_left[i].x for i in _palm_ids) / len(_palm_ids) * w
         v_lh = sum(lm_left[i].y for i in _palm_ids) / len(_palm_ids) * h
 
+        # Fallback: pinhole projection (same sign convention as right arm)
         lh_x = -(u_lh - cam.cx) / cam.fx * START_Y * TRANS_SCALE
         lh_z = START_Z + (-(v_lh - cam.cy) / cam.fy * START_Y) * TRANS_SCALE
         lh_y = START_Y
 
-        # Palm length in pixels (wrist→middle MCP) for mono depth estimation
+        # Palm length in pixels (wrist→middle MCP) for mono depth fallback
         lh_span = np.hypot(lm_left[9].x * w - lm_left[0].x * w,
                            lm_left[9].y * h - lm_left[0].y * h)
 
-        # ZED point cloud depth for left hand
+        # ZED point cloud depth (same method as right arm)
         depth_ok = False
         pc = zed.get_point_cloud()
         if pc is not None:
@@ -606,12 +600,11 @@ def _update(data:       mujoco.MjData,
 
         raw_lh_pos = np.array([lh_x, lh_y, lh_z])
 
-        # ── Mirror right arm: filter in sensor space first, then clamp ───
+        # Filter in sensor space, then clamp (mirrors right arm pipeline)
         if left_pos_f is not None:
             filtered_lh = left_pos_f(raw_lh_pos)
         else:
             filtered_lh = raw_lh_pos.copy()
-
         if _left_smoothed_pos is not None:
             d_raw = filtered_lh - _left_smoothed_pos
             dist_raw = np.linalg.norm(d_raw)
@@ -620,7 +613,7 @@ def _update(data:       mujoco.MjData,
         _left_smoothed_pos = filtered_lh.copy()
 
         if _left_calib_flag:
-            # Mirror right arm: reset filter first, then set ref = raw (delta=0 at t=0)
+            # Reset filter first, then set ref = raw (delta=0 at t=0, same as right arm)
             if left_pos_f is not None:
                 left_pos_f.reset()
             _left_smoothed_pos = raw_lh_pos.copy()
@@ -782,7 +775,7 @@ _robot_shoulder_w = None
 _last_morph_print_time = 0.0
 
 # Auto-calibration timer (seconds after viewer opens)
-AUTO_CALIB_SEC = 10
+AUTO_CALIB_SEC = 5.0
 _start_time = None      # set once in main()
 
 
@@ -824,8 +817,8 @@ def main():
     # Pass y_offset so vertical alignment is ready when STEREO_DEPTH is re-enabled.
     zed     = ZEDCamera(camera_id=CAMERA_ID,
                         y_offset=geo.Y_OFFSET_PX if STEREO_DEPTH else 0)
-    tracker      = StereoHandTracker(zed)
-    pose_tracker = ArmTracker(zed)
+    tracker = StereoHandTracker()
+    pose_tracker = ArmTracker()
 
     # Physics
     model = mujoco.MjModel.from_xml_path(_SCENE_XML)
