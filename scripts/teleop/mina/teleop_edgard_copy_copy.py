@@ -691,9 +691,9 @@ def _update(data:         mujoco.MjData,
         #   -dq_z → visual body-Ry  (body local Y axis)
         half_x = wrist_z / 2.0          # roll  → visual Rz (body local Z)
         dq_x = np.array([np.cos(half_x), np.sin(half_x), 0.0, 0.0])
-        half_y = -wrist_x / 2.0         # pitch → visual Rx (body local X)
+        half_y = -wrist_y / 2.0         # yaw   → visual Rx (body local X)
         dq_y = np.array([np.cos(half_y), 0.0, np.sin(half_y), 0.0])
-        half_z = -wrist_y / 2.0         # yaw   → visual Ry (body local Y)
+        half_z = -wrist_x / 2.0         # pitch → visual Ry (body local Y)
         dq_z = np.array([np.cos(half_z), 0.0, 0.0, np.sin(half_z)])
         # Apply in body-local frame: BASE * dq_x * dq_y * dq_z
         q = _quat_mul(BASE_QUAT, dq_x)
