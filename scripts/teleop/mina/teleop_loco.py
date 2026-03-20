@@ -78,14 +78,16 @@ MORPH_SCALE_MAX = 1.50
 # Bras — sensibilité par axe [x-latéral, y-profondeur, z-hauteur] (repère robot)
 # Le z-axis MediaPipe Pose (profondeur mono) est le plus bruité → y-profondeur plus faible.
 # Augmenter un axe = plus de déplacement du bras dans cette direction.
-ARM_RIGHT_AXIS_GAIN = np.array([1, 0.9, 1])  # [latéral, profondeur, hauteur]
-ARM_LEFT_AXIS_GAIN  = np.array([1, 0.9, 1])
+ARM_RIGHT_AXIS_GAIN = np.array([2.0, 0.9, 2.2])  # [latéral, profondeur, hauteur] — latéral augmenté
+ARM_LEFT_AXIS_GAIN  = np.array([2.5, 0.9, 2.2])  # latéral augmenté pour bras gauche
 
 # Torso-relative arm control
 USE_TORSO_RELATIVE = True
-_MP_SIGN_X = 1.0   # latéral : flip camera non-miroir
-_MP_SIGN_Y = -1.0   # mp.y pointe vers le BAS dans MP world → inverser pour robot.z(up)
-_MP_SIGN_Z = 1.0   # mp.z(toward-cam) → robot.y(fwd) : sens opposé
+_MP_SIGN_X = +1.0  # latéral : BHL right arm à X négatif → bras droite = target_x plus négatif
+_MP_SIGN_Y = -1.0  # mp.y pointe vers le BAS dans MP world → inverser pour robot.z(up)
+_MP_SIGN_Z = -1.0  # mp.z(toward-cam) → robot.y(fwd) : sens opposé
+# Bras gauche : latéral inversé (symétrie miroir, left arm à X positif)
+_LEFT_LATERAL_SIGN = -1.0
 
 # Référence torse stable : mélange épaule + centre torse (hanches+épaules)
 # 0.0 = épaule pure (ancien comportement)  1.0 = centre torse pur
@@ -747,6 +749,7 @@ def _update(robot:        TeleopMujocoSimulator,
             cur_r_sh      = data.xpos[model.body("arm_right_shoulder_pitch").id].copy()
             ee_offset     = _right_ee_start - _right_sh_start
             arm_target_pos = cur_r_sh + ee_offset + delta_torso
+            print(f"[HORIZ] hand_rel[0]={hand_rel[0]:+.3f} delta_lat={delta_torso[0]:+.3f} target_x={arm_target_pos[0]:+.3f}")
         elif _right_ref_pos is not None and _right_ee_start is not None:
             right_delta   = np.array([sim_x, sim_y, sim_z]) - _right_ref_pos
             arm_target_pos = _right_ee_start + right_delta * _arm_scale_right * ARM_RIGHT_AXIS_GAIN
@@ -795,10 +798,12 @@ def _update(robot:        TeleopMujocoSimulator,
 
             if _mp_left_hand_rel_ref is not None and _left_ee_start is not None:
                 delta_l   = (_mp_left_smoothed_rel - _mp_left_hand_rel_ref) * _arm_scale_left * ARM_LEFT_AXIS_GAIN
+                delta_l[0] *= _LEFT_LATERAL_SIGN  # latéral inversé pour bras gauche (miroir)
                 # Ancre sur l'épaule courante (compense le déplacement du robot lors de la marche)
                 cur_l_sh  = data.xpos[model.body("arm_left_shoulder_pitch").id]
                 ee_offset_l = _left_ee_start - _left_sh_start
                 target_lh = cur_l_sh + ee_offset_l + delta_l
+                print(f"[HORIZ L] hand_rel[0]={hand_rel_l[0]:+.3f} delta_lat={delta_l[0]:+.3f} target_x={target_lh[0]:+.3f}")
                 _last_left_target = target_lh.copy()
                 ik_left.solve(model, data, target_lh)
                 robot._arm_left_q = ik_left._last_q.copy()

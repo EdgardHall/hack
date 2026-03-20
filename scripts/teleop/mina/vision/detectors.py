@@ -164,15 +164,15 @@ class StereoHandTracker:
             import mediapipe as mp
             self._mp_hands_cls = mp.solutions.hands
             self._mp_draw = mp.solutions.drawing_utils
-            # mode perf: model_complexity=0 réduit la latence
+            # model_complexity=1 gives better z depth estimates
             self._mp_tracker = mp.solutions.hands.Hands(
                 static_image_mode=False,
                 max_num_hands=2,
-                model_complexity=0,
+                model_complexity=1,
                 min_detection_confidence=0.5,
                 min_tracking_confidence=0.9,
             )
-            print("[StereoHandTracker] MediaPipe Hands initialisé (model_complexity=0).")
+            print("[StereoHandTracker] MediaPipe Hands initialisé (model_complexity=1).")
         except Exception as e:
             print(f"[StereoHandTracker] MediaPipe non disponible ({e}).")
 

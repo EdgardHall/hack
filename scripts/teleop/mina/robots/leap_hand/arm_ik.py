@@ -24,7 +24,7 @@ _RIGHT_ACTS = [
     "hold_arm_right_elbow_pitch_joint",
     "hold_arm_right_elbow_roll_joint",
 ]
-_RIGHT_EE = "arm_right_elbow_roll"
+_RIGHT_EE = "arm_right_hand_link"
 
 _LEFT_JOINTS = [
     "arm_left_shoulder_pitch_joint",
