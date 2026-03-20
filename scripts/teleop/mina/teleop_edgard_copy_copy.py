@@ -350,7 +350,10 @@ def _update(data:         mujoco.MjData,
             right_torso_f:'OneEuroFilter | None' = None,
             mid_l:        'int | None' = None,
             left_joint_f: 'OneEuroFilter | None' = None,
-            left_pos2_f:  'OneEuroFilter | None' = None) -> None:
+            left_pos2_f:  'OneEuroFilter | None' = None,
+            left_orient_f:'OneEuroFilter | None' = None,
+            left_pitch_f2:'OneEuroFilter | None' = None,
+            left_yaw_f2:  'OneEuroFilter | None' = None) -> None:
     """
     Single-frame update: capture → detect → retarget → actuate.
 
@@ -358,6 +361,7 @@ def _update(data:         mujoco.MjData,
     Left physical hand  → left arm IK (position only).
     """
     global _wrist_ref_angle, _wrist_calib_count, _pitch_ref_angle, _pitch_calib_count, _yaw_ref_angle, _yaw_calib_count, _last_hand_time, _calibrate_flag, _left_calib_flag, _left_ref_pos, _left_ee_start, _last_left_target, _left_mono_ref_span
+    global _left_wrist_ref_angle, _left_pitch_ref_angle, _left_yaw_ref_angle
     global _right_ref_pos, _right_ee_start, _arm_scale_left, _arm_scale_right
     global _robot_reach_left, _robot_reach_right, _robot_shoulder_w
     global _last_morph_print_time
@@ -389,7 +393,13 @@ def _update(data:         mujoco.MjData,
         _wrist_ref_angle = None; _wrist_calib_count = 0
         _pitch_ref_angle = None; _pitch_calib_count = 0
         _yaw_ref_angle   = None; _yaw_calib_count  = 0
+        _left_wrist_ref_angle = None
+        _left_pitch_ref_angle = None
+        _left_yaw_ref_angle   = None
         orient_f.reset(); pitch_f.reset(); yaw_f.reset()
+        if left_orient_f is not None: left_orient_f.reset()
+        if left_pitch_f2 is not None: left_pitch_f2.reset()
+        if left_yaw_f2   is not None: left_yaw_f2.reset()
         joint_f.reset()
         data.ctrl[:] = 0.0
         data.qvel[:] = 0.0
@@ -691,9 +701,9 @@ def _update(data:         mujoco.MjData,
         #   -dq_z → visual body-Ry  (body local Y axis)
         half_x = wrist_z / 2.0          # roll  → visual Rz (body local Z)
         dq_x = np.array([np.cos(half_x), np.sin(half_x), 0.0, 0.0])
-        half_y = -wrist_y / 2.0         # yaw   → visual Rx (body local X)
+        half_y = wrist_y / 2.0          # yaw   → visual Rx (body local X)
         dq_y = np.array([np.cos(half_y), 0.0, np.sin(half_y), 0.0])
-        half_z = -wrist_x / 2.0         # pitch → visual Ry (body local Y)
+        half_z = wrist_x / 2.0          # pitch → visual Ry (body local Y)
         dq_z = np.array([np.cos(half_z), 0.0, 0.0, np.sin(half_z)])
         # Apply in body-local frame: BASE * dq_x * dq_y * dq_z
         q = _quat_mul(BASE_QUAT, dq_x)
@@ -763,7 +773,74 @@ def _update(data:         mujoco.MjData,
         if np.linalg.norm(d2) > MOCAP_MAX_STEP:
             new_lh2 = data.mocap_pos[mid_l] + d2 * (MOCAP_MAX_STEP / np.linalg.norm(d2))
         data.mocap_pos[mid_l] = new_lh2
-        data.mocap_quat[mid_l] = BASE_QUAT.copy()
+
+        # ── Left wrist rotation (same logic as right hand) ───────────────
+        lm_ol = lm_other.landmark
+        # Raw angles from left hand landmarks
+        raw_angle_l = np.arctan2(lm_ol[13].y - lm_ol[5].y, lm_ol[13].x - lm_ol[5].x)
+        dy_pl = lm_ol[9].y - lm_ol[0].y
+        dz_pl = lm_ol[9].z - lm_ol[0].z
+        raw_pitch_l = np.arctan2(dz_pl, dy_pl)
+        dx_yl = lm_ol[17].x - lm_ol[5].x
+        dz_yl = lm_ol[17].z - lm_ol[5].z
+        raw_yaw_l = dz_yl / max(abs(dx_yl), 0.01)
+
+        # Capture reference on the first valid frame after calibration.
+        # Don't rely on _left_calib_flag (it may be consumed by arm IK before
+        # this block runs when lm_other was briefly None on the calib frame).
+        if _left_wrist_ref_angle is None and _wrist_ref_angle is not None:
+            _left_wrist_ref_angle = raw_angle_l
+            _left_pitch_ref_angle = raw_pitch_l
+            _left_yaw_ref_angle   = raw_yaw_l
+            if left_orient_f is not None: left_orient_f.reset()
+            if left_pitch_f2 is not None: left_pitch_f2.reset()
+            if left_yaw_f2   is not None: left_yaw_f2.reset()
+
+        if _left_wrist_ref_angle is None:
+            data.mocap_quat[mid_l] = BASE_QUAT.copy()
+        else:
+            # Roll (Rz)
+            dl = (raw_angle_l - _left_wrist_ref_angle + np.pi) % (2 * np.pi) - np.pi
+            dl = +dl
+            dl = float(np.clip(dl, -0.9, 0.9))
+            if left_orient_f is not None:
+                dl = float(left_orient_f(np.array([dl]))[0])
+            dl = 0.0 if abs(dl) < WRIST_DZ_RZ else np.sign(dl) * (abs(dl) - WRIST_DZ_RZ)
+            wl_z = float(np.clip(dl * WRIST_SCALE * 0.9, -WRIST_MAX_RAD, WRIST_MAX_RAD))
+
+            # Pitch (Rx)
+            dp_l = (raw_pitch_l - _left_pitch_ref_angle + np.pi) % (2 * np.pi) - np.pi
+            dp_l = float(np.clip(dp_l, -0.9, 0.9))
+            if left_pitch_f2 is not None:
+                dp_l = float(left_pitch_f2(np.array([dp_l]))[0])
+            dp_l = 0.0 if abs(dp_l) < WRIST_DZ_RX else np.sign(dp_l) * (abs(dp_l) - WRIST_DZ_RX)
+            wl_x = float(np.clip(dp_l * WRIST_SCALE * 5.0, -WRIST_MAX_RAD, WRIST_MAX_RAD))
+
+            # Yaw (Ry)
+            dy_l = (raw_yaw_l - _left_yaw_ref_angle + np.pi) % (2 * np.pi) - np.pi
+            dy_l = -dy_l
+            dy_l *= RY_POS_BOOST if dy_l > 0 else RY_NEG_BOOST
+            dy_l = float(np.clip(dy_l, -0.9, 0.9))
+            if left_yaw_f2 is not None:
+                dy_l = float(left_yaw_f2(np.array([dy_l]))[0])
+            dy_l = 0.0 if abs(dy_l) < WRIST_DZ_RY else np.sign(dy_l) * (abs(dy_l) - WRIST_DZ_RY)
+            wl_y = float(np.clip(-dy_l * WRIST_SCALE, -WRIST_MAX_RAD, WRIST_MAX_RAD))
+
+            # Decouple Rz when Ry active
+            red_l = RZ_RY_DECOUPLE * abs(wl_y)
+            wl_z = (wl_z - np.sign(wl_z) * red_l) if abs(wl_z) > red_l else 0.0
+
+            # Build quaternion (same axis mapping as right hand)
+            hx_l = wl_z / 2.0
+            dqx_l = np.array([np.cos(hx_l), np.sin(hx_l), 0.0, 0.0])
+            hy_l = wl_y / 2.0
+            dqy_l = np.array([np.cos(hy_l), 0.0, np.sin(hy_l), 0.0])
+            hz_l = wl_x / 2.0
+            dqz_l = np.array([np.cos(hz_l), 0.0, 0.0, np.sin(hz_l)])
+            q_l = _quat_mul(BASE_QUAT, dqx_l)
+            q_l = _quat_mul(q_l, dqy_l)
+            q_l = _quat_mul(q_l, dqz_l)
+            data.mocap_quat[mid_l] = q_l / np.linalg.norm(q_l)
 
         # Finger retargeting for left hand → ctrl[12:24]
         if ik is not None and left_joint_f is not None:
@@ -1015,6 +1092,9 @@ def _update(data:         mujoco.MjData,
 _wrist_ref_angle = None
 _pitch_ref_angle = None
 _yaw_ref_angle = None
+_left_wrist_ref_angle = None
+_left_pitch_ref_angle = None
+_left_yaw_ref_angle   = None
 _last_hand_time = 0.0
 _calibrate_flag = False
 _reset_flag = None
@@ -1114,6 +1194,9 @@ def main():
     right_torso_f = None
     left_joint_f  = OneEuroFilter(JOINT_FREQ, min_cutoff=JOINT_MC, beta=JOINT_BETA)
     left_pos2_f   = OneEuroFilter(POS_FREQ,   min_cutoff=POS_MC,   beta=POS_BETA)
+    left_orient_f = OneEuroFilter(WRIST_FREQ, min_cutoff=WRIST_MC, beta=WRIST_BETA)
+    left_pitch_f2 = OneEuroFilter(WRIST_FREQ, min_cutoff=WRIST_MC, beta=WRIST_BETA)
+    left_yaw_f2   = OneEuroFilter(WRIST_FREQ, min_cutoff=WRIST_MC, beta=WRIST_BETA)
 
     # Spawn both hands at rest position
     arm_offset = _init_hand(model, data)
@@ -1145,7 +1228,8 @@ def main():
         while v.is_running():
             _update(data, zed, tracker, pose_tracker, ik, pos_f, joint_f, orient_f, pitch_f, yaw_f,
                     mid, arm_ik, arm_offset, left_arm_ik, left_pos_f, right_torso_f,
-                    mid_l=mid_l, left_joint_f=left_joint_f, left_pos2_f=left_pos2_f)
+                    mid_l=mid_l, left_joint_f=left_joint_f, left_pos2_f=left_pos2_f,
+                    left_orient_f=left_orient_f, left_pitch_f2=left_pitch_f2, left_yaw_f2=left_yaw_f2)
 
             for _ in range(N_SUBSTEPS):
                 mujoco.mj_step(model, data)
