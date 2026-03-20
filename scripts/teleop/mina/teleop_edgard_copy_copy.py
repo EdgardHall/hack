@@ -118,7 +118,7 @@ WRIST_BETA     = 0.01
 HOLD_POSE_SEC  = 1.0   # seconds to hold last pose before resetting
 
 # Rest orientation of the hand (unchanged from last push)
-BASE_QUAT = np.array([0.0, 1.0, 0.0, 0.0])   # Rx(180°): palm facing up (stable physics)
+BASE_QUAT = np.array([-0.7071, 0.7071, 0.0, 0.0])  # Rx(180°) + Rx(+90°) en body frame
 
 # ── Handedness filter ─────────────────────────────────────────────────────────────────────
 # ZED is a non-mirrored camera: your RIGHT hand appears on the LEFT side of the
@@ -264,18 +264,30 @@ def _init_hand(model: mujoco.MjModel, data: mujoco.MjData,
         data.qpos[model.jnt_qposadr[sp_jid]] = -np.pi / 2
         data.qpos[model.jnt_qposadr[ep_jid]] = np.pi / 4
 
-    mid  = model.body("hand_proxy").mocapid[0]
-    pos  = np.array([0.0, START_Y, START_Z])
+    mid   = model.body("hand_proxy").mocapid[0]
+    pos_r = np.array([ 0.15, START_Y, START_Z])
+    pos_l = np.array([-0.15, START_Y, START_Z])
 
-    data.mocap_pos[mid]  = pos
+    data.mocap_pos[mid]  = pos_r
     data.mocap_quat[mid] = BASE_QUAT.copy()
 
     jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "palm_free")
     if jid != -1:
         addr = model.jnt_qposadr[jid]
-        data.qpos[addr:addr+3] = pos
-        # Pour l'Inspire hand: inspire_palm est contrôlé par le weld sur hand_proxy,
-        # on initialise avec l'orientation du hand_proxy (BASE_QUAT) sans rotation additionnelle.
+        data.qpos[addr:addr+3]   = pos_r
+        data.qpos[addr+3:addr+7] = BASE_QUAT.copy()
+
+    # Main gauche
+    mid_l_bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "hand_proxy_l")
+    if mid_l_bid != -1:
+        mid_l = model.body("hand_proxy_l").mocapid[0]
+        data.mocap_pos[mid_l]  = pos_l
+        data.mocap_quat[mid_l] = BASE_QUAT.copy()
+
+    jid_l = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "palm_free_l")
+    if jid_l != -1:
+        addr = model.jnt_qposadr[jid_l]
+        data.qpos[addr:addr+3]   = pos_l
         data.qpos[addr+3:addr+7] = BASE_QUAT.copy()
 
     # Lock arm actuators at their current qpos
@@ -306,7 +318,10 @@ def _update(data:         mujoco.MjData,
             arm_offset:   np.ndarray = np.zeros(3),
             left_arm_ik:  'ArmIKSolver | None' = None,
             left_pos_f:   'OneEuroFilter | None' = None,
-            right_torso_f:'OneEuroFilter | None' = None) -> None:
+            right_torso_f:'OneEuroFilter | None' = None,
+            mid_l:        'int | None' = None,
+            left_joint_f: 'OneEuroFilter | None' = None,
+            left_pos2_f:  'OneEuroFilter | None' = None) -> None:
     """
     Single-frame update: capture → detect → retarget → actuate.
 
@@ -321,6 +336,7 @@ def _update(data:         mujoco.MjData,
     import time as _time
     ik_info = None
     left_ik_info = None
+    n_hand = 12   # nombre de joints par main Inspire (toujours 12)
     frame_l, frame_r = zed.get_frames()
     if frame_l is None:
         return
@@ -647,18 +663,51 @@ def _update(data:         mujoco.MjData,
                 arm_target_pos = data.mocap_pos[mid] - arm_offset
             ik_info = arm_ik.solve(data.model, data, arm_target_pos, q)
 
-        # ── Direct angle retargeting (only after calibration) ────────
+        # ── Direct angle retargeting right hand (only after calibration) ────────
         if ik is not None:
             q_raw    = ik.retarget(None, lm_l)
             q_smooth = joint_f(q_raw)
-            n_hand = len(q_smooth)   # 12 for Inspire hand
             for i in range(n_hand):
-                # Clamp using joint range (not actuator ctrlrange which may be [0,0])
-                jid = data.model.actuator_trnid[i, 0]
-                lo  = data.model.jnt_range[jid, 0]
-                hi  = data.model.jnt_range[jid, 1]
+                jid_r = data.model.actuator_trnid[i, 0]
+                lo  = data.model.jnt_range[jid_r, 0]
+                hi  = data.model.jnt_range[jid_r, 1]
                 q_smooth[i] = float(np.clip(q_smooth[i], lo, hi))
             data.ctrl[:n_hand] = q_smooth
+
+    # ── Left hand Inspire: position + finger retargeting ─────────────────
+    if mid_l is not None and lm_other is not None:
+        lm_other_l = lm_other.landmark
+        cam = geo.ZED2I
+
+        # Position from left hand landmarks
+        _palm_ids = (0, 5, 9, 13, 17)
+        u_lh2 = sum(lm_other_l[i].x for i in _palm_ids) / len(_palm_ids) * w
+        v_lh2 = sum(lm_other_l[i].y for i in _palm_ids) / len(_palm_ids) * h
+        lh2_x = -(u_lh2 - cam.cx) / cam.fx * START_Y * TRANS_SCALE
+        lh2_z =  START_Z + (-(v_lh2 - cam.cy) / cam.fy * START_Y) * TRANS_SCALE
+        lh2_y =  START_Y
+
+        raw_lh2 = np.array([lh2_x, lh2_y, lh2_z])
+        if left_pos2_f is not None:
+            new_lh2 = left_pos2_f(raw_lh2)
+        else:
+            new_lh2 = raw_lh2
+        d2 = new_lh2 - data.mocap_pos[mid_l]
+        if np.linalg.norm(d2) > MOCAP_MAX_STEP:
+            new_lh2 = data.mocap_pos[mid_l] + d2 * (MOCAP_MAX_STEP / np.linalg.norm(d2))
+        data.mocap_pos[mid_l] = new_lh2
+        data.mocap_quat[mid_l] = BASE_QUAT.copy()
+
+        # Finger retargeting for left hand → ctrl[12:24]
+        if ik is not None and left_joint_f is not None:
+            q_raw_l    = ik.retarget(None, lm_other_l)
+            q_smooth_l = left_joint_f(q_raw_l)
+            for i in range(n_hand):
+                jid_l2 = data.model.actuator_trnid[n_hand + i, 0]
+                lo = data.model.jnt_range[jid_l2, 0]
+                hi = data.model.jnt_range[jid_l2, 1]
+                q_smooth_l[i] = float(np.clip(q_smooth_l[i], lo, hi))
+            data.ctrl[n_hand:n_hand * 2] = q_smooth_l
 
     # ── Left arm IK ──────────────────────────────────────────────────────
     if left_arm_ik is not None:
@@ -979,11 +1028,12 @@ def main():
     model = mujoco.MjModel.from_xml_path(_SCENE_XML)
     data  = mujoco.MjData(model)
 
-    # Mocap body index for hand_proxy
-    mid = model.body("hand_proxy").mocapid[0]
+    # Mocap body indices
+    mid   = model.body("hand_proxy").mocapid[0]
+    mid_l_bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "hand_proxy_l")
+    mid_l = model.body("hand_proxy_l").mocapid[0] if mid_l_bid != -1 else None
 
-    # Retargeter, arm IK (right + left) and filters
-    # Inspire hand only: 12 joints, actuators at indices 0..11, no humanoid
+    # Retargeter, filters — right and left Inspire hands (12 joints each)
     ik          = IKRetargeter(model)
     arm_ik      = None
     left_arm_ik = None
@@ -994,8 +1044,10 @@ def main():
     yaw_f         = OneEuroFilter(WRIST_FREQ, min_cutoff=WRIST_MC, beta=WRIST_BETA)
     left_pos_f    = None
     right_torso_f = None
+    left_joint_f  = OneEuroFilter(JOINT_FREQ, min_cutoff=JOINT_MC, beta=JOINT_BETA)
+    left_pos2_f   = OneEuroFilter(POS_FREQ,   min_cutoff=POS_MC,   beta=POS_BETA)
 
-    # Spawn hand at rest position (no arms)
+    # Spawn both hands at rest position
     arm_offset = _init_hand(model, data)
 
     # Camera viewer in a separate lightweight process (only imports cv2,
@@ -1024,7 +1076,8 @@ def main():
     with mujoco.viewer.launch_passive(model, data, key_callback=_key_callback) as v:
         while v.is_running():
             _update(data, zed, tracker, pose_tracker, ik, pos_f, joint_f, orient_f, pitch_f, yaw_f,
-                    mid, arm_ik, arm_offset, left_arm_ik, left_pos_f, right_torso_f)
+                    mid, arm_ik, arm_offset, left_arm_ik, left_pos_f, right_torso_f,
+                    mid_l=mid_l, left_joint_f=left_joint_f, left_pos2_f=left_pos2_f)
 
             for _ in range(N_SUBSTEPS):
                 mujoco.mj_step(model, data)
