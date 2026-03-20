@@ -27,16 +27,25 @@ MediaPipe landmark indices (21 total):
 import numpy as np
 
 # ── Tuning ─────────────────────────────────────────────────────────────────────
-# Max inter-bone angle MediaPipe produces at a fully-curled joint (~103°)
-_MP_MAX = 1.8   # radians
+# Max bend MediaPipe produces for regular fingers at full curl
+_MP_MAX = 1.8   # radians — used for index/middle/ring/pinky joints
 
-# Practical Inspire upper limits (slightly below XML max)
+# Inspire finger limits (slightly below XML max)
 _MCP_MAX  = 1.40   # proximal joints (xml max 1.47)
 _INT_MAX  = 1.50   # intermediate joints (xml max 1.56)
-_TH_YAW   = 1.20   # thumb abduction (xml max 1.308)
-_TH_PITCH = 0.55   # thumb CMC pitch (xml max 0.6)
-_TH_INT   = 0.75   # thumb intermediate (xml max 0.8)
-_TH_DIS   = 0.38   # thumb distal (xml max 0.4)
+
+# ── Thumb-specific tuning ───────────────────────────────────────────────────────
+# The thumb joints have small ranges AND MediaPipe thumb bends are smaller.
+# We use per-joint reference maximums calibrated to the thumb's actual ROM.
+_TH_YAW       = 1.20   # abduction target (xml max 1.308)
+_TH_PITCH     = 0.55   # thumb CMC pitch limit (xml max 0.6)
+_TH_INT       = 0.75   # thumb intermediate limit (xml max 0.8)
+_TH_DIS       = 0.38   # thumb distal limit (xml max 0.4)
+# Reference bends: how much each thumb joint actually bends in MediaPipe at full curl
+# (much smaller than _MP_MAX=1.8 because the thumb has a different anatomy)
+_TH_CMC_REF   = 0.45   # CMC joint bend at full curl (~25°)
+_TH_MCP_REF   = 0.55   # MCP joint bend at full curl (~30°)
+_TH_IP_REF    = 1.00   # IP  joint bend at full curl (~57°)
 
 # MediaPipe landmark indices
 WRIST      = 0
@@ -103,20 +112,34 @@ class IKRetargeter:
         tip = _lm3(lm, THUMB_IP)
         tt  = _lm3(lm, THUMB_TIP)
         im  = _lm3(lm, INDEX_MCP)
+        pm  = _lm3(lm, PINKY_MCP)
 
-        # [0] Yaw: thumb spreads toward index (opposition / abduction)
-        #     Normalized lateral distance of thumb tip toward index MCP
-        opposition = float(np.clip((im[0] - tt[0]) / hand_scale * 1.2, 0.0, 1.0))
-        q[0] = opposition * _TH_YAW
+        # [0] Yaw (abduction): angle between thumb and palm plane.
+        # Palm normal = cross(index_MCP - wrist, pinky_MCP - wrist).
+        # Project thumb CMC→TIP vector onto the palm normal; the larger this
+        # component is relative to the thumb length, the more the thumb is spread.
+        palm_u = im - w
+        palm_v = pm - w
+        palm_normal = np.cross(palm_u, palm_v)
+        n_pn = np.linalg.norm(palm_normal)
+        thumb_dir = tt - tc
+        n_td = np.linalg.norm(thumb_dir)
+        if n_pn > 1e-6 and n_td > 1e-6:
+            sin_abduct = abs(float(np.dot(thumb_dir / n_td, palm_normal / n_pn)))
+        else:
+            sin_abduct = 0.0
+        q[0] = float(np.clip(sin_abduct * 1.5, 0.0, 1.0)) * _TH_YAW
 
-        # [1] Proximal pitch: CMC curl (how much thumb lifts from palm plane)
-        q[1] = _scale(_bend(tc - w,  tm - tc), _TH_PITCH)
+        # [1][2][3] Thumb curl — each joint has its own calibrated reference bend.
+        # Using per-joint _TH_*_REF instead of _MP_MAX gives full-range motion
+        # even though the thumb bends less than fingers in MediaPipe space.
+        b_cmc = _bend(tc - w,   tm  - tc)
+        b_mcp = _bend(tm - tc,  tip - tm)
+        b_ip  = _bend(tip - tm, tt  - tip)
 
-        # [2] Intermediate: MCP bend
-        q[2] = _scale(_bend(tm - tc, tip - tm), _TH_INT)
-
-        # [3] Distal: IP bend
-        q[3] = _scale(_bend(tip - tm, tt - tip), _TH_DIS)
+        q[1] = float(np.clip(b_cmc / _TH_CMC_REF * _TH_PITCH, 0.0, _TH_PITCH))
+        q[2] = float(np.clip(b_mcp / _TH_MCP_REF * _TH_INT,   0.0, _TH_INT))
+        q[3] = float(np.clip(b_ip  / _TH_IP_REF  * _TH_DIS,   0.0, _TH_DIS))
 
         # ── Index finger ─────────────────────────────────────────────────────
         ip  = _lm3(lm, INDEX_MCP);  ipp = _lm3(lm, INDEX_PIP)

@@ -238,7 +238,7 @@ def _pose_morphology(pose_result):
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 _DIR       = os.path.dirname(os.path.abspath(__file__))
-_SCENE_XML = os.path.join(_DIR, "robots", "leap_hand", "scene_inspire.xml")
+_SCENE_XML = os.path.join(_DIR, "robots", "leap_hand", "scene_inspire_hand_only.xml")
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -561,7 +561,7 @@ def _update(data:         mujoco.MjData,
 
         # Roll (Rz)
         delta = (raw_angle - _wrist_ref_angle + np.pi) % (2 * np.pi) - np.pi
-        delta = -delta
+        delta = +delta
         delta = float(np.clip(delta, -0.9, 0.9))
         delta = float(orient_f(np.array([delta]))[0])
         if abs(delta) < WRIST_DZ_RZ:
@@ -983,36 +983,20 @@ def main():
     mid = model.body("hand_proxy").mocapid[0]
 
     # Retargeter, arm IK (right + left) and filters
-    # Inspire hand: 12 joints, actuators at indices 0..11
+    # Inspire hand only: 12 joints, actuators at indices 0..11, no humanoid
     ik          = IKRetargeter(model)
-    arm_ik      = ArmIKSolver(model, side="right")
-    left_arm_ik = ArmIKSolver(model, side="left")
+    arm_ik      = None
+    left_arm_ik = None
     pos_f         = OneEuroFilter(POS_FREQ,   min_cutoff=POS_MC,   beta=POS_BETA)
     joint_f       = OneEuroFilter(JOINT_FREQ, min_cutoff=JOINT_MC, beta=JOINT_BETA)
     orient_f      = OneEuroFilter(WRIST_FREQ, min_cutoff=WRIST_MC, beta=WRIST_BETA)
     pitch_f       = OneEuroFilter(WRIST_FREQ, min_cutoff=WRIST_MC, beta=WRIST_BETA)
     yaw_f         = OneEuroFilter(WRIST_FREQ, min_cutoff=WRIST_MC, beta=WRIST_BETA)
-    left_pos_f    = OneEuroFilter(POS_FREQ,   min_cutoff=POS_MC,   beta=POS_BETA)
-    # Filtre dédié pour le bras droit en repère torse (sensor-space, comme edgard.py)
-    right_torso_f = OneEuroFilter(POS_FREQ,   min_cutoff=POS_MC,   beta=POS_BETA)
+    left_pos_f    = None
+    right_torso_f = None
 
-    # Spawn hand + arms at rest position
-    arm_offset = _init_hand(model, data, arm_ik, left_arm_ik)
-
-    # Robot morphology references at neutral pose (for human->robot scaling)
-    mujoco.mj_forward(model, data)
-    r_sh = data.xpos[model.body("arm_right_shoulder_pitch").id].copy()
-    l_sh = data.xpos[model.body("arm_left_shoulder_pitch").id].copy()
-    r_ee = data.xpos[arm_ik.ee_body_id].copy()
-    l_ee = data.xpos[left_arm_ik.ee_body_id].copy()
-    _robot_reach_right = float(np.linalg.norm(r_ee - r_sh))
-    _robot_reach_left = float(np.linalg.norm(l_ee - l_sh))
-    _robot_shoulder_w = float(np.linalg.norm(r_sh - l_sh))
-
-    # Enable clamping from the very first frame (prevents gravity drift
-    # during the pre-calibration period)
-    arm_ik._last_q = data.qpos[arm_ik.qpos_adr].copy()
-    left_arm_ik._last_q = data.qpos[left_arm_ik.qpos_adr].copy()
+    # Spawn hand at rest position (no arms)
+    arm_offset = _init_hand(model, data)
 
     # Camera viewer in a separate lightweight process (only imports cv2,
     # NOT mujoco — avoids the Cocoa / OpenGL conflict with mjpython on macOS).
@@ -1044,8 +1028,10 @@ def main():
 
             for _ in range(N_SUBSTEPS):
                 mujoco.mj_step(model, data)
-                arm_ik.clamp_after_step(data)
-                left_arm_ik.clamp_after_step(data)
+                if arm_ik is not None:
+                    arm_ik.clamp_after_step(data)
+                if left_arm_ik is not None:
+                    left_arm_ik.clamp_after_step(data)
             v.sync()
 
     # Clean shutdown
