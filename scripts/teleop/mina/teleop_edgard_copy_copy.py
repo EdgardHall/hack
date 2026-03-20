@@ -814,7 +814,7 @@ def _update(data:         mujoco.MjData,
             if left_pitch_f2 is not None:
                 dp_l = float(left_pitch_f2(np.array([dp_l]))[0])
             dp_l = 0.0 if abs(dp_l) < WRIST_DZ_RX else np.sign(dp_l) * (abs(dp_l) - WRIST_DZ_RX)
-            wl_x = float(np.clip(dp_l * WRIST_SCALE * 5.0, -WRIST_MAX_RAD, WRIST_MAX_RAD))
+            wl_x = float(np.clip(-dp_l * WRIST_SCALE * 5.0, -WRIST_MAX_RAD, WRIST_MAX_RAD))
 
             # Yaw (Ry)
             dy_l = (raw_yaw_l - _left_yaw_ref_angle + np.pi) % (2 * np.pi) - np.pi
@@ -824,7 +824,7 @@ def _update(data:         mujoco.MjData,
             if left_yaw_f2 is not None:
                 dy_l = float(left_yaw_f2(np.array([dy_l]))[0])
             dy_l = 0.0 if abs(dy_l) < WRIST_DZ_RY else np.sign(dy_l) * (abs(dy_l) - WRIST_DZ_RY)
-            wl_y = float(np.clip(-dy_l * WRIST_SCALE, -WRIST_MAX_RAD, WRIST_MAX_RAD))
+            wl_y = float(np.clip(dy_l * WRIST_SCALE, -WRIST_MAX_RAD, WRIST_MAX_RAD))
 
             # Decouple Rz when Ry active
             red_l = RZ_RY_DECOUPLE * abs(wl_y)
