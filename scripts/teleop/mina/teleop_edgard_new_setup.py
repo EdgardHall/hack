@@ -493,16 +493,31 @@ def _update(data:         mujoco.MjData,
     morph_live = _pose_morphology(pose_res)
     now = _time.monotonic()
 
-    # ── Debug position main gauche (1 Hz, avant tout return) ─────────────────
+    # ── Debug delta position des deux mains (1 Hz) ───────────────────────────
     if now - _last_depth_log_time >= 1.0:
         _last_depth_log_time = now
-        calib_str = "OK " if _wrist_ref_angle is not None else "---"
+        calib = _wrist_ref_angle is not None
+
+        # Main droite
+        rp = data.mocap_pos[mid]
+        if calib and _right_ref_pos is not None:
+            dr = np.array([R_START_X, R_START_Y, R_START_Z]) - rp   # delta depuis start
+            # delta réel = pos_actuelle - R_START
+            dr = rp - np.array([R_START_X, R_START_Y, R_START_Z])
+            print(f"[R dx={dr[0]:+.4f}  dy={dr[1]:+.4f}  dz={dr[2]:+.4f}]  pos=({rp[0]:+.3f},{rp[1]:+.3f},{rp[2]:+.3f})")
+        else:
+            print(f"[R calib={'OK' if calib else '---'}]  pos=({rp[0]:+.3f},{rp[1]:+.3f},{rp[2]:+.3f})  (pas de ref)")
+
+        # Main gauche
         if mid_l is not None:
             lp = data.mocap_pos[mid_l]
-            lhand_str = "L.hand=détectée" if (hasattr(tracker, '_last_lm_other') and False) else "L.hand=?"
-            print(f"[L_HAND pos] calib={calib_str} | x={lp[0]:+.4f}  y={lp[1]:+.4f}  z={lp[2]:+.4f}")
+            if calib and _left_mocap_ref_pos is not None:
+                dl = lp - np.array([L_START_X, L_START_Y, L_START_Z])
+                print(f"[L dx={dl[0]:+.4f}  dy={dl[1]:+.4f}  dz={dl[2]:+.4f}]  pos=({lp[0]:+.3f},{lp[1]:+.3f},{lp[2]:+.3f})")
+            else:
+                print(f"[L calib={'OK' if calib else '---'}]  pos=({lp[0]:+.3f},{lp[1]:+.3f},{lp[2]:+.3f})  (pas de ref)")
         else:
-            print("[L_HAND pos] mid_l=None")
+            print("[L mid_l=None]")
 
     if now - _last_morph_print_time >= MORPH_PRINT_EVERY_SEC:
         if (pose_res is not None
