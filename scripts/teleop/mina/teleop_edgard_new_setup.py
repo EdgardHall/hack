@@ -97,9 +97,9 @@ RZ_RY_DECOUPLE = 0.6    # subtract this × Ry from Rz to cancel cross-talk
 USE_IMU_ORIENTATION = True   # True = IMU pilote l'orientation, False = MediaPipe
 IMU_SCALE      = 1.0         # gain global sur les deltas IMU (1.0 = 1:1)
 # Mapping IMU Euler → axes MuJoCo wrist  (index: 0=roll 1=pitch 2=yaw, signe: +1 ou -1)
-IMU_MAP_RZ = ( 1, +1.0)   # wrist_z (roll  body-Rz) ← IMU euler[1]
-IMU_MAP_RX = ( 0, +1.0)   # wrist_x (pitch body-Rx) ← IMU euler[0]
-IMU_MAP_RY = ( 2, +1.0)   # wrist_y (yaw   body-Ry) ← IMU euler[2]
+IMU_MAP_RZ = ( 2, +1.0)   # wrist_z (roll  body-Rz) ← IMU euler[1]
+IMU_MAP_RX = ( 1, +1.0)   # wrist_x (pitch body-Rx) ← IMU euler[0]
+IMU_MAP_RY = ( 0, +1.0)   # wrist_y (yaw   body-Ry) ← IMU euler[2]
 
 # Morphological calibration (human -> robot scale)
 MORPH_SCALE_MIN = 0.60
@@ -726,6 +726,10 @@ def _update(data:         mujoco.MjData,
 
         _imu_cur  = _imu_reader.get_latest()
         _ie       = _imu_cur.get('euler')
+        # Si l'IMU arrive après la calibration, on prend la 1ère valeur comme ref
+        if _ie is not None and not _imu_calib_ref.get('euler'):
+            _imu_calib_ref['euler'] = list(_ie)
+            print(f"[IMU] Ref tardive capturée : Rx={_ie[0]:+.2f}°  Ry={_ie[1]:+.2f}°  Rz={_ie[2]:+.2f}°")
         _ref_e    = _imu_calib_ref.get('euler')
         _imu_ok   = USE_IMU_ORIENTATION and (_ie is not None) and (_ref_e is not None)
 

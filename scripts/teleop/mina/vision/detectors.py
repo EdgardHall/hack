@@ -168,9 +168,9 @@ class StereoHandTracker:
             self._mp_tracker = mp.solutions.hands.Hands(
                 static_image_mode=False,
                 max_num_hands=2,
-                model_complexity=1,
-                min_detection_confidence=0.5,
-                min_tracking_confidence=0.9,
+                model_complexity=0,
+                min_detection_confidence=0.3,
+                min_tracking_confidence=0.3,
             )
             print("[StereoHandTracker] MediaPipe Hands initialisé (model_complexity=1).")
         except Exception as e:
