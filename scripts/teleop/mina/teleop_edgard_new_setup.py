@@ -926,7 +926,7 @@ def _update(data:         mujoco.MjData,
                             DEPTH_MIN_M < depth_lh2 < DEPTH_MAX_M):
                         lh2_x = -float(pc_lh2_val[0]) * TRANS_SCALE
                         lh2_y =  START_Y + float(pc_lh2_val[1]) * TRANS_SCALE
-                        lh2_z =  START_Z + (DEPTH_MID_M - depth_lh2) * DEPTH_SCALE * TRANS_SCALE
+                        lh2_z =  START_Z - (DEPTH_MID_M - depth_lh2) * DEPTH_SCALE * TRANS_SCALE
                 except Exception:
                     pass
 
@@ -1154,7 +1154,7 @@ def _update(data:         mujoco.MjData,
                                 DEPTH_MIN_M < depth_lh < DEPTH_MAX_M):
                             lh_x = -float(pc_lh[0]) * TRANS_SCALE
                             lh_y = START_Y + float(pc_lh[1]) * TRANS_SCALE
-                            lh_z = START_Z + (DEPTH_MID_M - depth_lh) * DEPTH_SCALE * TRANS_SCALE
+                            lh_z = START_Z - (DEPTH_MID_M - depth_lh) * DEPTH_SCALE * TRANS_SCALE
                             depth_ok = True
                     except Exception:
                         pass
@@ -1162,7 +1162,7 @@ def _update(data:         mujoco.MjData,
             if not depth_ok and _left_mono_ref_span is not None and lh_span > 10:
                 mono_depth_m = DEPTH_MID_M * _left_mono_ref_span / lh_span
                 mono_depth_m = float(np.clip(mono_depth_m, DEPTH_MIN_M, DEPTH_MAX_M))
-                lh_z = START_Z + (DEPTH_MID_M - mono_depth_m) * DEPTH_SCALE * TRANS_SCALE
+                lh_z = START_Z - (DEPTH_MID_M - mono_depth_m) * DEPTH_SCALE * TRANS_SCALE
 
             raw_lh_pos = np.array([lh_x, lh_y, lh_z])
 
@@ -1369,7 +1369,7 @@ _imu_calib_ref:      dict = {}   # référence IMU droite capturée à la calibr
 _imu_left_calib_ref: dict = {}   # référence IMU gauche capturée à la calibration
 
 # Auto-calibration timer (seconds after viewer opens)
-AUTO_CALIB_SEC = 20
+AUTO_CALIB_SEC = 25
 _start_time = None      # set once in main()
 
 
