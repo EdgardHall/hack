@@ -41,6 +41,7 @@ from robots.leap_hand.ik_retargeting     import palm_quat
 from robots.leap_hand.arm_ik             import ArmIKSolver
 import _imu_reader
 from _imu_reader import imu_right as _imu_right, imu_left as _imu_left
+import _unitree_publisher as _up
 
 # ── Tunable constants ─────────────────────────────────────────────────────────
 CAMERA_ID    = 4       # 0 = webcam / seule caméra détectée. Mettre 1 quand la ZED est branchée.
@@ -74,8 +75,18 @@ DEPTH_MAX_M  = 2.00    # élargi pour couvrir plus de distances
 DEPTH_MID_M  = 0.60    # distance neutre typique devant la ZED
 DEPTH_SCALE  = 0.2     # m de déplacement sim-Y par m de profondeur
 TRANS_SCALE  = 6.0     # global translation gain (higher = more movement)
-START_Y      = 0.30    # initial sim Y (forward) of the hand proxy — also used as fixed Y
-START_Z      = 0.45    # initial sim Z (height) of the hand proxy
+START_Y      = 0.30    # initial sim Y (forward) — used as fixed Y for mono mode
+
+# Position initiale de chaque proxy mocap dans la sim (mètres)
+R_START_X    =  0.15   # main droite X (latéral, positif = droite)
+R_START_Y    =  0.30   # main droite Y (avant/arrière)
+R_START_Z    =  0.45   # main droite Z (hauteur)
+
+L_START_X    = -0.15   # main gauche X (latéral, négatif = gauche)
+L_START_Y    =  0.30   # main gauche Y (avant/arrière)
+L_START_Z    =  0.45   # main gauche Z (hauteur)
+
+START_Z      = R_START_Z   # alias gardé pour compatibilité
 
 # Epipolar constraint — only checked when STEREO_DEPTH = True
 EPIPOLAR_TOL = 40      # px (relaxed — tighten once Y_OFFSET_PX is tuned for your unit)
@@ -93,6 +104,10 @@ MOCAP_MAX_STEP = 0.015  # max position change per frame (m) — prevents telepor
 RY_POS_BOOST   = 1.2    # reduced yaw sensitivity (positive side)
 RY_NEG_BOOST   = 2.0    # reduced yaw sensitivity (negative side)
 RZ_RY_DECOUPLE = 0.6    # subtract this × Ry from Rz to cancel cross-talk
+
+# ── Robot réel Unitree (DDS) ──────────────────────────────────────────────────
+SEND_TO_ROBOT      = False        # True = publie sur rt/inspire/cmd + rt/arm_sdk
+ROBOT_NETWORK_IFACE = "eth0"      # interface réseau vers le robot (ex: eth0, enp3s0)
 
 # ── IMU orientation ──────────────────────────────────────────────────────────
 USE_IMU_ORIENTATION = True   # True = IMU pilote l'orientation, False = MediaPipe
@@ -338,8 +353,8 @@ def _init_hand(model: mujoco.MjModel, data: mujoco.MjData,
         data.qpos[model.jnt_qposadr[ep_jid]] = np.pi / 4
 
     mid   = model.body("hand_proxy").mocapid[0]
-    pos_r = np.array([ 0.15, START_Y, START_Z])
-    pos_l = np.array([-0.15, START_Y, START_Z])
+    pos_r = np.array([R_START_X, R_START_Y, R_START_Z])
+    pos_l = np.array([L_START_X, L_START_Y, L_START_Z])
 
     data.mocap_pos[mid]  = pos_r
     data.mocap_quat[mid] = BASE_QUAT.copy()
@@ -405,6 +420,7 @@ def _update(data:         mujoco.MjData,
     Left physical hand  → left arm IK (position only).
     """
     global _wrist_ref_angle, _wrist_calib_count, _pitch_ref_angle, _pitch_calib_count, _yaw_ref_angle, _yaw_calib_count, _last_hand_time, _calibrate_flag, _left_calib_flag, _left_mocap_teleport, _left_ref_pos, _left_ee_start, _last_left_target, _left_mono_ref_span
+    global _left_mocap_ref_pos
     global _left_wrist_ref_angle, _left_pitch_ref_angle, _left_yaw_ref_angle
     global _last_imu_debug_time, _imu_calib_ref, _imu_left_calib_ref
     global _right_ref_pos, _right_ee_start, _arm_scale_left, _arm_scale_right
@@ -450,6 +466,7 @@ def _update(data:         mujoco.MjData,
         data.ctrl[:] = 0.0
         data.qvel[:] = 0.0
         _left_ref_pos        = None
+        _left_mocap_ref_pos  = None
         _left_mocap_teleport = False
         _last_left_target    = None
         _left_mono_ref_span  = None
@@ -475,6 +492,18 @@ def _update(data:         mujoco.MjData,
     pose_res = pose_tracker.process(frame_l) if pose_tracker is not None else None
     morph_live = _pose_morphology(pose_res)
     now = _time.monotonic()
+
+    # ── Debug position main gauche (1 Hz, avant tout return) ─────────────────
+    if now - _last_depth_log_time >= 1.0:
+        _last_depth_log_time = now
+        calib_str = "OK " if _wrist_ref_angle is not None else "---"
+        if mid_l is not None:
+            lp = data.mocap_pos[mid_l]
+            lhand_str = "L.hand=détectée" if (hasattr(tracker, '_last_lm_other') and False) else "L.hand=?"
+            print(f"[L_HAND pos] calib={calib_str} | x={lp[0]:+.4f}  y={lp[1]:+.4f}  z={lp[2]:+.4f}")
+        else:
+            print("[L_HAND pos] mid_l=None")
+
     if now - _last_morph_print_time >= MORPH_PRINT_EVERY_SEC:
         if (pose_res is not None
                 and pose_res.pose_world_landmarks is not None):
@@ -483,11 +512,9 @@ def _update(data:         mujoco.MjData,
             tx = (wlm[11].x + wlm[12].x + wlm[23].x + wlm[24].x) / 4.0
             ty = (wlm[11].y + wlm[12].y + wlm[23].y + wlm[24].y) / 4.0
             tz = (wlm[11].z + wlm[12].z + wlm[23].z + wlm[24].z) / 4.0
-            print(
-                f"[TORSO] x={tx:+.3f}  y={ty:+.3f}  z={tz:+.3f}  (m, MediaPipe world frame)"
-            )
+            pass
         else:
-            print("[TORSO] pose non détectée")
+            pass
         _last_morph_print_time = now
 
     # ── Find each hand by handedness label ──────────────────────────────
@@ -632,16 +659,7 @@ def _update(data:         mujoco.MjData,
     _depth_now = _time.monotonic()
     if _depth_now - _last_depth_log_time >= 1.0:
         _last_depth_log_time = _depth_now
-        if not STEREO_DEPTH:
-            print("[DEPTH] STEREO_DEPTH=False — mode mono (Y fixe)")
-        elif depth_cm is not None:
-            _l_mocap_y = f"  L_mocap_Y={float(data.mocap_pos[mid_l][1]):+.3f} m" if mid_l is not None else ""
-            print(f"[DEPTH R] dist={depth_cm/100:.3f} m  sim_Y={sim_y:+.3f} m  "
-                  f"mocap_Y={float(data.mocap_pos[mid][1]):+.3f} m{_l_mocap_y}")
-        else:
-            _l_mocap_y = f"  L_mocap_Y={float(data.mocap_pos[mid_l][1]):+.3f} m" if mid_l is not None else ""
-            print(f"[DEPTH R] {hud_mode}: {hud_detail if hud_detail else 'pas de PC valide'}  "
-                  f"sim_Y={sim_y:+.3f} m  mocap_Y={float(data.mocap_pos[mid][1]):+.3f} m{_l_mocap_y}")
+        pass  # depth log supprimé
 
     # ── Compute raw wrist angles ────────────────────────────────────────
     idx_mcp  = lm_l[5]
@@ -672,6 +690,18 @@ def _update(data:         mujoco.MjData,
         yaw_f.reset()
         pos_f.reset()
         joint_f.reset()
+        # Reset complet de l'état main gauche pour éviter la dérive post-calibration.
+        # Sans ça, _left_wrist_ref_angle garde son ancienne valeur → les filtres gauches
+        # ne sont jamais réinitialisés → dérive immédiate après calibration.
+        _left_wrist_ref_angle = None
+        _left_pitch_ref_angle = None
+        _left_yaw_ref_angle   = None
+        _left_mocap_ref_pos   = None   # sera capturé au 1er frame valide après calibration
+        if left_orient_f is not None: left_orient_f.reset()
+        if left_pitch_f2 is not None: left_pitch_f2.reset()
+        if left_yaw_f2   is not None: left_yaw_f2.reset()
+        if left_pos2_f   is not None: left_pos2_f.reset()
+        if left_joint_f  is not None: left_joint_f.reset()
         _calibrate_flag      = False
         _left_calib_flag     = True
         _left_mocap_teleport = True   # première frame gauche → téléportation directe
@@ -693,11 +723,7 @@ def _update(data:         mujoco.MjData,
             right_scale = _robot_reach_right / max(morph["right_reach_h"], 1e-6)
             _arm_scale_left = float(np.clip(left_scale, MORPH_SCALE_MIN, MORPH_SCALE_MAX))
             _arm_scale_right = float(np.clip(right_scale, MORPH_SCALE_MIN, MORPH_SCALE_MAX))
-            print(
-                f"[MORPH] scales L={_arm_scale_left:.2f} R={_arm_scale_right:.2f} "
-                f"(human shoulder={morph['shoulder_w_h']:.3f}m, "
-                f"robot shoulder={_robot_shoulder_w:.3f}m)"
-            )
+            pass
         else:
             _arm_scale_left = 1.0
             _arm_scale_right = 1.0
@@ -716,25 +742,22 @@ def _update(data:         mujoco.MjData,
         if _imu_snap_l.get('euler'): _imu_left_calib_ref['euler'] = list(_imu_snap_l['euler'])
         if _imu_snap_l.get('acc'):   _imu_left_calib_ref['acc']   = list(_imu_snap_l['acc'])
 
-        print("=" * 70)
-        print("[CALIB-IMU] Références capturées à la calibration")
-        e = _imu_calib_ref.get('euler')
-        if e: print(f"  IMU-R Euler ref  Rx={e[0]:+8.3f}°  Ry={e[1]:+8.3f}°  Rz={e[2]:+8.3f}°")
-        else: print("  IMU-R Euler ref  — pas de données")
-        el = _imu_left_calib_ref.get('euler')
-        if el: print(f"  IMU-L Euler ref  Rx={el[0]:+8.3f}°  Ry={el[1]:+8.3f}°  Rz={el[2]:+8.3f}°")
-        else:  print("  IMU-L Euler ref  — pas de données")
-        print(f"  MediaPipe ref    roll={float(np.degrees(raw_angle)):+8.3f}°  "
-              f"pitch={float(np.degrees(raw_pitch)):+8.3f}°  yaw={float(np.degrees(raw_yaw)):+8.3f}°")
-        print("=" * 70)
+        pass  # calib-IMU log supprimé
 
     # ── Before calibration: hand frozen at start pose ─────────────────
     if _wrist_ref_angle is None:
         wrist_x = wrist_y = wrist_z = wrist_z_raw = 0.0
     else:
-        # ── Mocap position (only after calibration) ──────────────────
+        # ── Mocap position (only after calibration) — tracking delta ─
+        # On applique seulement le delta depuis la position à la calibration,
+        # mappé sur R_START. Si la main ne bouge pas → proxy reste à R_START.
         raw_pos = np.array([sim_x, sim_y, sim_z])
-        new_pos = pos_f(raw_pos)
+        if _right_ref_pos is not None:
+            delta_r = raw_pos - _right_ref_pos
+            target_pos = np.array([R_START_X, R_START_Y, R_START_Z]) + delta_r
+        else:
+            target_pos = raw_pos
+        new_pos = pos_f(target_pos)
         delta_pos = new_pos - data.mocap_pos[mid]
         dist = np.linalg.norm(delta_pos)
         if dist > MOCAP_MAX_STEP:
@@ -746,7 +769,7 @@ def _update(data:         mujoco.MjData,
         # Si l'IMU arrive après la calibration, on prend la 1ère valeur comme ref
         if _ie is not None and not _imu_calib_ref.get('euler'):
             _imu_calib_ref['euler'] = list(_ie)
-            print(f"[IMU-R] Ref tardive capturée : Rx={_ie[0]:+.2f}°  Ry={_ie[1]:+.2f}°  Rz={_ie[2]:+.2f}°")
+            pass
         _ref_e    = _imu_calib_ref.get('euler')
         _imu_ok   = USE_IMU_ORIENTATION and (_ie is not None) and (_ref_e is not None)
 
@@ -813,10 +836,7 @@ def _update(data:         mujoco.MjData,
             mp_droll  = float(np.degrees(raw_angle - _wrist_ref_angle))
             mp_dpitch = float(np.degrees(raw_pitch - _pitch_ref_angle))
             mp_dyaw   = float(np.degrees(raw_yaw   - _yaw_ref_angle))
-            src = "IMU[actif]" if _imu_ok else "IMU[N/A→MP]"
-            print(f"{src}  drx={_rx}°  dry={_ry}°  drz={_rz}°    dax={_ax}  day={_ay}  daz={_az} m/s²")
-            print(f"MP         drx={mp_dpitch:+.2f}°  dry={mp_dyaw:+.2f}°  drz={mp_droll:+.2f}°")
-            print(f"wrist      x={wrist_x:+.3f}  y={wrist_y:+.3f}  z={wrist_z:+.3f} rad")
+            pass
 
         # Decouple uniquement en mode MediaPipe (cross-talk inexistant avec IMU)
         wrist_z_raw = wrist_z
@@ -906,9 +926,9 @@ def _update(data:         mujoco.MjData,
         _palm_ids = (0, 5, 9, 13, 17)
         u_lh2 = sum(lm_other_l[i].x for i in _palm_ids) / len(_palm_ids) * w
         v_lh2 = sum(lm_other_l[i].y for i in _palm_ids) / len(_palm_ids) * h
-        lh2_x = -(u_lh2 - cam.cx) / cam.fx * START_Y * TRANS_SCALE
-        lh2_y =  START_Y + (-(v_lh2 - cam.cy) / cam.fy * START_Y) * TRANS_SCALE
-        lh2_z =  START_Z
+        lh2_x = -(u_lh2 - cam.cx) / cam.fx * L_START_Y * TRANS_SCALE
+        lh2_y =  L_START_Y + (-(v_lh2 - cam.cy) / cam.fy * L_START_Y) * TRANS_SCALE
+        lh2_z =  L_START_Z
 
         # ── Depth axis gauche : ZED point cloud au centre de la paume ────────
         if STEREO_DEPTH:
@@ -931,25 +951,32 @@ def _update(data:         mujoco.MjData,
                     pass
 
         raw_lh2 = np.array([lh2_x, lh2_y, lh2_z])
-        if left_pos2_f is not None:
-            new_lh2 = left_pos2_f(raw_lh2)
-        else:
-            new_lh2 = raw_lh2
 
+        # Tracking delta : capture la position absolue ZED/MP au 1er frame post-calibration
+        # et applique seulement le delta depuis ce point sur L_START.
+        # Ainsi, si la main ne bouge pas, le proxy reste à L_START_X/Y/Z.
         if _left_mocap_teleport:
-            # Première frame après calibration : téléportation directe sans MOCAP_MAX_STEP.
-            # Évite la dérive gauche progressive due à l'écart entre la position initiale
-            # XML [-0.15, 0.3, 0.3] et la vraie position détectée de la main gauche.
-            data.mocap_pos[mid_l] = new_lh2
+            _left_mocap_ref_pos = raw_lh2.copy()
             if left_pos2_f is not None:
-                left_pos2_f.reset()   # reset du filtre sur la position téléportée
-                left_pos2_f(new_lh2)  # seed le filtre avec la position de départ
+                left_pos2_f.reset()
+                left_pos2_f(np.array([L_START_X, L_START_Y, L_START_Z]))
             _left_mocap_teleport = False
+
+        if _left_mocap_ref_pos is not None:
+            delta_lh2 = raw_lh2 - _left_mocap_ref_pos
+            target_lh2 = np.array([L_START_X, L_START_Y, L_START_Z]) + delta_lh2
         else:
-            d2 = new_lh2 - data.mocap_pos[mid_l]
-            if np.linalg.norm(d2) > MOCAP_MAX_STEP:
-                new_lh2 = data.mocap_pos[mid_l] + d2 * (MOCAP_MAX_STEP / np.linalg.norm(d2))
-            data.mocap_pos[mid_l] = new_lh2
+            target_lh2 = raw_lh2
+
+        if left_pos2_f is not None:
+            new_lh2 = left_pos2_f(target_lh2)
+        else:
+            new_lh2 = target_lh2
+
+        d2 = new_lh2 - data.mocap_pos[mid_l]
+        if np.linalg.norm(d2) > MOCAP_MAX_STEP:
+            new_lh2 = data.mocap_pos[mid_l] + d2 * (MOCAP_MAX_STEP / np.linalg.norm(d2))
+        data.mocap_pos[mid_l] = new_lh2
 
         # ── Left wrist rotation (same logic as right hand) ───────────────
         lm_ol = lm_other.landmark
@@ -981,7 +1008,7 @@ def _update(data:         mujoco.MjData,
             # Ref tardive si IMU gauche arrive après calibration
             if _ie_l is not None and not _imu_left_calib_ref.get('euler'):
                 _imu_left_calib_ref['euler'] = list(_ie_l)
-                print(f"[IMU-L] Ref tardive capturée : Rx={_ie_l[0]:+.2f}°  Ry={_ie_l[1]:+.2f}°  Rz={_ie_l[2]:+.2f}°")
+                pass
             _ref_e_l    = _imu_left_calib_ref.get('euler')
             _imu_ok_l   = USE_IMU_ORIENTATION and (_ie_l is not None) and (_ref_e_l is not None)
             _IMU_DZ_L   = 0.02   # deadzone IMU gauche (~1°)
@@ -1356,6 +1383,9 @@ _mp_right_hand_rel_ref = None   # vecteur de référence épaule droite → poig
 _mp_left_hand_rel_ref  = None   # vecteur de référence épaule gauche → poignet gauche
 _mp_left_smoothed_rel  = None   # signal bras gauche filtré en espace capteur (MOCAP_MAX_STEP)
 
+# Référence absolue ZED/MP de la main gauche à la calibration (pour tracking delta)
+_left_mocap_ref_pos = None
+
 # Morphological calibration state (human -> robot scaling)
 _arm_scale_left = 1.0
 _arm_scale_right = 1.0
@@ -1473,7 +1503,7 @@ def main():
                                            damping=5e-3, ik_step=0.6,
                                            ik_max_iters=2, recovery_max_iters=6)
         except Exception as _e:
-            print(f"[G1 IK] Impossible d'initialiser : {_e}")
+            pass
 
     # Mocap body indices
     mid   = model.body("hand_proxy").mocapid[0]
@@ -1528,7 +1558,7 @@ def main():
                   _sh_l_pos, _sh_l_quat, _sh_ctrl, _N_CTRL_H, _sh_run),
             daemon=True)
         _hands_proc.start()
-        print(f"[HANDS VIEWER] Subprocess lancé (PID {_hands_proc.pid}) → {_FUSED_SCENE_XML}")
+        pass
 
     # Camera viewer in a separate lightweight process (only imports cv2,
     # NOT mujoco — avoids the Cocoa / OpenGL conflict with mjpython on macOS).
@@ -1556,17 +1586,8 @@ def main():
     # ── IMU right + left hands (LPMS-B2) ────────────────────────────────
     _imu_right.start()
     _imu_left.start()
-    print("[IMU] Attente connexion IMU droite (max 15s)…")
-    if _imu_right.wait_ready(timeout=15.0):
-        print("[IMU-R] ✓ IMU droit prêt")
-    else:
-        print("[IMU-R] ⚠  IMU droit non disponible dans les 15s")
-    print("[IMU] Attente connexion IMU gauche (max 10s)…")
-    if _imu_left.wait_ready(timeout=10.0):
-        print("[IMU-L] ✓ IMU gauche prêt")
-    else:
-        print("[IMU-L] ⚠  IMU gauche non disponible dans les 10s")
-    print("[IMU] Calibration dans 20s")
+    _imu_right.wait_ready(timeout=15.0)
+    _imu_left.wait_ready(timeout=10.0)
 
     # ── Boucle principale ─────────────────────────────────────────────────────
     with mujoco.viewer.launch_passive(model, data, key_callback=_key_callback) as v:
