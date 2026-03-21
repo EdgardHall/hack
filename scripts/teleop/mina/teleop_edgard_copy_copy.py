@@ -367,7 +367,7 @@ def _update(data:         mujoco.MjData,
     Right physical hand → LEAP fingers + right arm IK.
     Left physical hand  → left arm IK (position only).
     """
-    global _wrist_ref_angle, _wrist_calib_count, _pitch_ref_angle, _pitch_calib_count, _yaw_ref_angle, _yaw_calib_count, _last_hand_time, _calibrate_flag, _left_calib_flag, _left_ref_pos, _left_ee_start, _last_left_target, _left_mono_ref_span
+    global _wrist_ref_angle, _wrist_calib_count, _pitch_ref_angle, _pitch_calib_count, _yaw_ref_angle, _yaw_calib_count, _last_hand_time, _calibrate_flag, _left_calib_flag, _left_mocap_teleport, _left_ref_pos, _left_ee_start, _last_left_target, _left_mono_ref_span
     global _left_wrist_ref_angle, _left_pitch_ref_angle, _left_yaw_ref_angle
     global _right_ref_pos, _right_ee_start, _arm_scale_left, _arm_scale_right
     global _g1_right_ref_pos, _g1_left_ref_pos, _g1_right_ee_start, _g1_left_ee_start
@@ -411,9 +411,10 @@ def _update(data:         mujoco.MjData,
         joint_f.reset()
         data.ctrl[:] = 0.0
         data.qvel[:] = 0.0
-        _left_ref_pos = None
-        _last_left_target = None
-        _left_mono_ref_span = None
+        _left_ref_pos        = None
+        _left_mocap_teleport = False
+        _last_left_target    = None
+        _left_mono_ref_span  = None
         _right_ref_pos = None
         _right_ee_start = None
         _last_target_wrist_uv = None
@@ -595,12 +596,13 @@ def _update(data:         mujoco.MjData,
         if not STEREO_DEPTH:
             print("[DEPTH] STEREO_DEPTH=False — mode mono (Y fixe)")
         elif depth_cm is not None:
-            print(f"[DEPTH] dist={depth_cm/100:.3f} m  sim_Y={sim_y:+.3f} m  "
-                  f"sim_X={sim_x:+.3f} m  sim_Z={sim_z:+.3f} m  "
-                  f"mocap_Y={float(data.mocap_pos[mid][1]):+.3f} m")
+            _l_mocap_y = f"  L_mocap_Y={float(data.mocap_pos[mid_l][1]):+.3f} m" if mid_l is not None else ""
+            print(f"[DEPTH R] dist={depth_cm/100:.3f} m  sim_Y={sim_y:+.3f} m  "
+                  f"mocap_Y={float(data.mocap_pos[mid][1]):+.3f} m{_l_mocap_y}")
         else:
-            print(f"[DEPTH] {hud_mode}: {hud_detail if hud_detail else 'pas de PC valide'}  "
-                  f"sim_Y={sim_y:+.3f} m  mocap_Y={float(data.mocap_pos[mid][1]):+.3f} m")
+            _l_mocap_y = f"  L_mocap_Y={float(data.mocap_pos[mid_l][1]):+.3f} m" if mid_l is not None else ""
+            print(f"[DEPTH R] {hud_mode}: {hud_detail if hud_detail else 'pas de PC valide'}  "
+                  f"sim_Y={sim_y:+.3f} m  mocap_Y={float(data.mocap_pos[mid][1]):+.3f} m{_l_mocap_y}")
 
     # ── Compute raw wrist angles ────────────────────────────────────────
     idx_mcp  = lm_l[5]
@@ -631,8 +633,9 @@ def _update(data:         mujoco.MjData,
         yaw_f.reset()
         pos_f.reset()
         joint_f.reset()
-        _calibrate_flag = False
-        _left_calib_flag = True
+        _calibrate_flag      = False
+        _left_calib_flag     = True
+        _left_mocap_teleport = True   # première frame gauche → téléportation directe
         _right_ref_pos = np.array([sim_x, sim_y, sim_z], dtype=float)
         mujoco.mj_forward(data.model, data)
         _right_ee_start = data.xpos[arm_ik.ee_body_id].copy() if arm_ik is not None else None
@@ -766,6 +769,18 @@ def _update(data:         mujoco.MjData,
                 arm_target_pos = _right_ee_start + right_delta * _arm_scale_right * ARM_RIGHT_GAIN
             else:
                 arm_target_pos = data.mocap_pos[mid] - arm_offset
+
+            # ── Override axe Y (avant/arrière) avec ZED depth ────────────────
+            # Le torso-relatif utilise MediaPipe pour Y ; on le remplace par la
+            # profondeur ZED quand elle est disponible (plus précise et stable).
+            if (arm_target_pos is not None and STEREO_DEPTH
+                    and depth_cm is not None
+                    and _right_ref_pos is not None
+                    and _right_ee_start is not None):
+                depth_delta_y = (sim_y - _right_ref_pos[1]) * _arm_scale_right * ARM_RIGHT_GAIN
+                arm_target_pos = arm_target_pos.copy()
+                arm_target_pos[1] = _right_ee_start[1] + depth_delta_y
+
             ik_info = arm_ik.solve(data.model, data, arm_target_pos, q)
 
         # ── Direct angle retargeting right hand (only after calibration) ────────
@@ -792,15 +807,46 @@ def _update(data:         mujoco.MjData,
         lh2_z =  START_Z + (-(v_lh2 - cam.cy) / cam.fy * START_Y) * TRANS_SCALE
         lh2_y =  START_Y
 
+        # ── Depth axis gauche : ZED point cloud au centre de la paume ────────
+        if STEREO_DEPTH:
+            pc_l = zed.get_point_cloud()
+            if pc_l is not None:
+                try:
+                    import pyzed.sl as sl
+                    px_lh2 = int(np.clip(u_lh2, 0, w - 1))
+                    py_lh2 = int(np.clip(v_lh2, 0, h - 1))
+                    err_lh2, pc_lh2_val = pc_l.get_value(px_lh2, py_lh2)
+                    z_lh2   = float(pc_lh2_val[2])
+                    depth_lh2 = abs(z_lh2)   # RIGHT_HANDED_Y_UP : scène en -Z
+                    if (err_lh2 == sl.ERROR_CODE.SUCCESS and
+                            not np.isnan(z_lh2) and not np.isinf(z_lh2) and
+                            DEPTH_MIN_M < depth_lh2 < DEPTH_MAX_M):
+                        lh2_x = -float(pc_lh2_val[0]) * TRANS_SCALE
+                        lh2_y =  START_Y + (DEPTH_MID_M - depth_lh2) * DEPTH_SCALE * TRANS_SCALE
+                        lh2_z =  START_Z + float(pc_lh2_val[1]) * TRANS_SCALE
+                except Exception:
+                    pass
+
         raw_lh2 = np.array([lh2_x, lh2_y, lh2_z])
         if left_pos2_f is not None:
             new_lh2 = left_pos2_f(raw_lh2)
         else:
             new_lh2 = raw_lh2
-        d2 = new_lh2 - data.mocap_pos[mid_l]
-        if np.linalg.norm(d2) > MOCAP_MAX_STEP:
-            new_lh2 = data.mocap_pos[mid_l] + d2 * (MOCAP_MAX_STEP / np.linalg.norm(d2))
-        data.mocap_pos[mid_l] = new_lh2
+
+        if _left_mocap_teleport:
+            # Première frame après calibration : téléportation directe sans MOCAP_MAX_STEP.
+            # Évite la dérive gauche progressive due à l'écart entre la position initiale
+            # XML [-0.15, 0.3, 0.3] et la vraie position détectée de la main gauche.
+            data.mocap_pos[mid_l] = new_lh2
+            if left_pos2_f is not None:
+                left_pos2_f.reset()   # reset du filtre sur la position téléportée
+                left_pos2_f(new_lh2)  # seed le filtre avec la position de départ
+            _left_mocap_teleport = False
+        else:
+            d2 = new_lh2 - data.mocap_pos[mid_l]
+            if np.linalg.norm(d2) > MOCAP_MAX_STEP:
+                new_lh2 = data.mocap_pos[mid_l] + d2 * (MOCAP_MAX_STEP / np.linalg.norm(d2))
+            data.mocap_pos[mid_l] = new_lh2
 
         # ── Left wrist rotation (same logic as right hand) ───────────────
         lm_ol = lm_other.landmark
@@ -927,6 +973,22 @@ def _update(data:         mujoco.MjData,
                     # 3. Delta × gain → target IK (sans re-filtrage ni re-clamp)
                     delta_l = (_mp_left_smoothed_rel - _mp_left_hand_rel_ref) * _arm_scale_left * ARM_LEFT_GAIN
                     target_lh = _left_ee_start + delta_l
+
+                    # Override axe Y avec la depth ZED de la main gauche si dispo,
+                    # sinon fallback sur la depth de la main droite.
+                    if STEREO_DEPTH and _left_ee_start is not None:
+                        _lh_mocap_y = float(data.mocap_pos[mid_l][1]) if mid_l is not None else None
+                        _lh_ref_y   = (_left_ref_pos[1] if _left_ref_pos is not None
+                                       else (_right_ref_pos[1] if _right_ref_pos is not None else None))
+                        if _lh_mocap_y is not None and _lh_ref_y is not None:
+                            depth_delta_yl = (_lh_mocap_y - _lh_ref_y) * _arm_scale_left * ARM_LEFT_GAIN
+                            target_lh = target_lh.copy()
+                            target_lh[1] = _left_ee_start[1] + depth_delta_yl
+                        elif depth_cm is not None and _right_ref_pos is not None:
+                            depth_delta_yl = (sim_y - _right_ref_pos[1]) * _arm_scale_left * ARM_LEFT_GAIN
+                            target_lh = target_lh.copy()
+                            target_lh[1] = _left_ee_start[1] + depth_delta_yl
+
                     _last_left_target = target_lh.copy()
                     no_orient = np.array([1.0, 0.0, 0.0, 0.0])
                     left_ik_info = left_arm_ik.solve(data.model, data, target_lh, no_orient)
@@ -959,12 +1021,13 @@ def _update(data:         mujoco.MjData,
                         py_lh = int(np.clip(v_lh, 0, h - 1))
                         err_lh, pc_lh = pc.get_value(px_lh, py_lh)
                         z_lh = float(pc_lh[2])
+                        depth_lh = abs(z_lh)   # RIGHT_HANDED_Y_UP : scène en -Z
                         if (err_lh == sl.ERROR_CODE.SUCCESS and
-                                not np.isnan(z_lh) and
-                                DEPTH_MIN_M < z_lh < DEPTH_MAX_M):
+                                not np.isnan(z_lh) and not np.isinf(z_lh) and
+                                DEPTH_MIN_M < depth_lh < DEPTH_MAX_M):
                             lh_x = -float(pc_lh[0]) * TRANS_SCALE
-                            lh_y = START_Y + (DEPTH_MID_M - z_lh) * DEPTH_SCALE * TRANS_SCALE
-                            lh_z = START_Z + (-float(pc_lh[1])) * TRANS_SCALE
+                            lh_y = START_Y + (DEPTH_MID_M - depth_lh) * DEPTH_SCALE * TRANS_SCALE
+                            lh_z = START_Z + float(pc_lh[1]) * TRANS_SCALE
                             depth_ok = True
                     except Exception:
                         pass
@@ -1145,7 +1208,8 @@ _SHOW_EVERY = 5        # send 1 frame out of 5 to the viewer
 _VIEWER_SCALE = 0.35   # stronger downscale for lower CPU/GPU load
 
 # Left arm calibration state
-_left_calib_flag = False
+_left_calib_flag    = False
+_left_mocap_teleport = False   # True = prochain frame gauche → téléportation directe
 _left_ref_pos = None
 _left_ee_start = None
 _last_left_target = None
