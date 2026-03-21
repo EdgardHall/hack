@@ -23,6 +23,7 @@ Tuning guide (constants block below):
 """
 
 import os
+import faulthandler; faulthandler.enable()   # affiche la trace C en cas de segfault
 import multiprocessing as _mp
 import numpy as np
 import mujoco
@@ -44,7 +45,7 @@ N_SUBSTEPS   = 16       # lighter physics load for better FPS/thermals
 # ── Mode toggle ───────────────────────────────────────────────────────────────
 # False = monocular (left frame only, Y fixed) → tune IK first.
 # True  = stereo    (epipolar + triangulated depth) → requires ZED camera.
-STEREO_DEPTH = False  # mettre True une fois le tracking validé
+STEREO_DEPTH = True
 
 # One Euro Filter — joints (16-dim)
 JOINT_FREQ   = 30.0    # Hz: expected vision loop rate
@@ -64,10 +65,10 @@ X_SCALE      = 0.3     # legacy — no longer used
 Z_SCALE      = 0.3     # legacy — no longer used
 
 # Depth (stereo Z) → sim Y — only used when STEREO_DEPTH = True
-DEPTH_MIN_M  = 0.20
-DEPTH_MAX_M  = 0.90
-DEPTH_MID_M  = 0.45    # neutral depth → hand sits at START_Y
-DEPTH_SCALE  = 2.0     # m of sim-Y movement per m of depth change
+DEPTH_MIN_M  = 0.10    # élargi pour couvrir plus de distances
+DEPTH_MAX_M  = 2.00    # élargi pour couvrir plus de distances
+DEPTH_MID_M  = 0.60    # distance neutre typique devant la ZED
+DEPTH_SCALE  = 0.2     # m de déplacement sim-Y par m de profondeur
 TRANS_SCALE  = 6.0     # global translation gain (higher = more movement)
 START_Y      = 0.30    # initial sim Y (forward) of the hand proxy — also used as fixed Y
 START_Z      = 0.45    # initial sim Z (height) of the hand proxy
@@ -269,6 +270,12 @@ def _pose_morphology(pose_result):
 _DIR       = os.path.dirname(os.path.abspath(__file__))
 _SCENE_XML = os.path.join(_DIR, "robots", "leap_hand", "scene_inspire_hand_only.xml")
 
+# G1 humanoid (fixed, far from hands — purely visual)
+# Remplace ce chemin par None pour désactiver l'affichage du G1.
+_G1_XML    = "/home/edgard/Desktop/GR00T-WholeBodyControl/gear_sonic_deploy/g1/g1_29dof.xml"
+_G1_POS    = [3.0, 0.0, -0.036]          # position [x, y, z] en mètres
+_G1_QUAT   = [0.7071068, 0.0, 0.0, 0.7071068]  # +90° autour de Z [w, x, y, z]
+
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 def _init_hand(model: mujoco.MjModel, data: mujoco.MjData,
@@ -363,8 +370,9 @@ def _update(data:         mujoco.MjData,
     global _wrist_ref_angle, _wrist_calib_count, _pitch_ref_angle, _pitch_calib_count, _yaw_ref_angle, _yaw_calib_count, _last_hand_time, _calibrate_flag, _left_calib_flag, _left_ref_pos, _left_ee_start, _last_left_target, _left_mono_ref_span
     global _left_wrist_ref_angle, _left_pitch_ref_angle, _left_yaw_ref_angle
     global _right_ref_pos, _right_ee_start, _arm_scale_left, _arm_scale_right
+    global _g1_right_ref_pos, _g1_left_ref_pos, _g1_right_ee_start, _g1_left_ee_start
     global _robot_reach_left, _robot_reach_right, _robot_shoulder_w
-    global _last_morph_print_time
+    global _last_morph_print_time, _last_depth_log_time
     global _mp_right_hand_rel_ref, _mp_left_hand_rel_ref, _mp_left_smoothed_rel
     global _last_target_wrist_uv
     import time as _time
@@ -411,6 +419,10 @@ def _update(data:         mujoco.MjData,
         _last_target_wrist_uv = None
         _mp_right_hand_rel_ref = None
         _mp_left_hand_rel_ref  = None
+        _g1_right_ref_pos  = None
+        _g1_left_ref_pos   = None
+        _g1_right_ee_start = None
+        _g1_left_ee_start  = None
         _mp_left_smoothed_rel  = None
         if left_pos_f is not None:
             left_pos_f.reset()
@@ -538,41 +550,57 @@ def _update(data:         mujoco.MjData,
     # ── Depth axis (sim Y): ZED point cloud at palm center ────────────────
     sim_y      = START_Y
     depth_cm   = None
-    hud_mode   = "ZED DEPTH"
-    hud_col    = (0, 220, 0)   # green = ZED depth active
+    hud_mode   = "MONO [L]"
+    hud_col    = (0, 165, 255)
     hud_detail = ""
 
-    pc = zed.get_point_cloud()
-    if pc is not None:
-        try:
-            import pyzed.sl as sl
-            px_pc = int(np.clip(u_w, 0, w - 1))
-            py_pc = int(np.clip(v_w, 0, h - 1))
-            err_pc, pc_val = pc.get_value(px_pc, py_pc)
-            z_m = float(pc_val[2])
-            if (err_pc == sl.ERROR_CODE.SUCCESS and
-                    not np.isnan(z_m) and
-                    DEPTH_MIN_M < z_m < DEPTH_MAX_M):
-                # ZED RIGHT_HANDED_Y_UP: Z = toward camera (depth)
-                # ZED X = right, Y = up → recompute sim_x/sim_z from 3D
-                x_m = float(pc_val[0])
-                y_m = float(pc_val[1])
-                sim_x  = -x_m * TRANS_SCALE
-                sim_y  = START_Y + (DEPTH_MID_M - z_m) * DEPTH_SCALE * TRANS_SCALE
-                sim_z  = START_Z + (-y_m) * TRANS_SCALE
-                depth_cm   = z_m * 100
-                hud_detail = f"z={z_m:.2f}m"
-            else:
-                hud_mode   = "ZED NO DEPTH"
-                hud_col    = (0, 165, 255)
-                hud_detail = f"z={z_m:.2f}m (hors plage)" if not np.isnan(z_m) else "NaN"
-        except Exception as e:
-            hud_mode   = "ZED ERR"
-            hud_col    = (0, 0, 255)
-            hud_detail = str(e)
-    else:
-        hud_mode = "MONO [L]"
-        hud_col  = (0, 165, 255)
+    if STEREO_DEPTH:
+        pc = zed.get_point_cloud()
+        if pc is not None:
+            try:
+                import pyzed.sl as sl
+                px_pc = int(np.clip(u_w, 0, w - 1))
+                py_pc = int(np.clip(v_w, 0, h - 1))
+                err_pc, pc_val = pc.get_value(px_pc, py_pc)
+                z_m = float(pc_val[2])
+                # RIGHT_HANDED_Y_UP : Z pointe vers la caméra → scène en -Z
+                # on travaille toujours avec la distance positive (abs)
+                depth_m = abs(z_m)
+                if (err_pc == sl.ERROR_CODE.SUCCESS and
+                        not np.isnan(z_m) and not np.isinf(z_m) and
+                        DEPTH_MIN_M < depth_m < DEPTH_MAX_M):
+                    # ZED X = right, Y = up → sim_x (latéral), sim_z (hauteur)
+                    x_m = float(pc_val[0])
+                    y_m = float(pc_val[1])
+                    sim_x  = -x_m * TRANS_SCALE
+                    sim_y  = START_Y + (DEPTH_MID_M - depth_m) * DEPTH_SCALE * TRANS_SCALE
+                    sim_z  = START_Z + y_m * TRANS_SCALE
+                    depth_cm   = depth_m * 100
+                    hud_mode   = "ZED DEPTH"
+                    hud_col    = (0, 220, 0)
+                    hud_detail = f"z={depth_m:.2f}m"
+                else:
+                    hud_mode   = "ZED NO DEPTH"
+                    hud_col    = (0, 165, 255)
+                    hud_detail = f"z={depth_m:.2f}m (hors plage)" if not np.isnan(z_m) else "NaN"
+            except Exception as e:
+                hud_mode   = "ZED ERR"
+                hud_col    = (0, 0, 255)
+                hud_detail = str(e)
+
+    # ── Log depth console (1 Hz) ──────────────────────────────────────
+    _depth_now = _time.monotonic()
+    if _depth_now - _last_depth_log_time >= 1.0:
+        _last_depth_log_time = _depth_now
+        if not STEREO_DEPTH:
+            print("[DEPTH] STEREO_DEPTH=False — mode mono (Y fixe)")
+        elif depth_cm is not None:
+            print(f"[DEPTH] dist={depth_cm/100:.3f} m  sim_Y={sim_y:+.3f} m  "
+                  f"sim_X={sim_x:+.3f} m  sim_Z={sim_z:+.3f} m  "
+                  f"mocap_Y={float(data.mocap_pos[mid][1]):+.3f} m")
+        else:
+            print(f"[DEPTH] {hud_mode}: {hud_detail if hud_detail else 'pas de PC valide'}  "
+                  f"sim_Y={sim_y:+.3f} m  mocap_Y={float(data.mocap_pos[mid][1]):+.3f} m")
 
     # ── Compute raw wrist angles ────────────────────────────────────────
     idx_mcp  = lm_l[5]
@@ -920,25 +948,26 @@ def _update(data:         mujoco.MjData,
             lh_span = np.hypot(lm_left[9].x * w - lm_left[0].x * w,
                                lm_left[9].y * h - lm_left[0].y * h)
 
-            # ZED point cloud depth for left hand
+            # ZED point cloud depth for left hand (only when STEREO_DEPTH=True)
             depth_ok = False
-            pc = zed.get_point_cloud()
-            if pc is not None:
-                try:
-                    import pyzed.sl as sl
-                    px_lh = int(np.clip(u_lh, 0, w - 1))
-                    py_lh = int(np.clip(v_lh, 0, h - 1))
-                    err_lh, pc_lh = pc.get_value(px_lh, py_lh)
-                    z_lh = float(pc_lh[2])
-                    if (err_lh == sl.ERROR_CODE.SUCCESS and
-                            not np.isnan(z_lh) and
-                            DEPTH_MIN_M < z_lh < DEPTH_MAX_M):
-                        lh_x = -float(pc_lh[0]) * TRANS_SCALE
-                        lh_y = START_Y + (DEPTH_MID_M - z_lh) * DEPTH_SCALE * TRANS_SCALE
-                        lh_z = START_Z + (-float(pc_lh[1])) * TRANS_SCALE
-                        depth_ok = True
-                except Exception:
-                    pass
+            if STEREO_DEPTH:
+                pc = zed.get_point_cloud()
+                if pc is not None:
+                    try:
+                        import pyzed.sl as sl
+                        px_lh = int(np.clip(u_lh, 0, w - 1))
+                        py_lh = int(np.clip(v_lh, 0, h - 1))
+                        err_lh, pc_lh = pc.get_value(px_lh, py_lh)
+                        z_lh = float(pc_lh[2])
+                        if (err_lh == sl.ERROR_CODE.SUCCESS and
+                                not np.isnan(z_lh) and
+                                DEPTH_MIN_M < z_lh < DEPTH_MAX_M):
+                            lh_x = -float(pc_lh[0]) * TRANS_SCALE
+                            lh_y = START_Y + (DEPTH_MID_M - z_lh) * DEPTH_SCALE * TRANS_SCALE
+                            lh_z = START_Z + (-float(pc_lh[1])) * TRANS_SCALE
+                            depth_ok = True
+                    except Exception:
+                        pass
 
             if not depth_ok and _left_mono_ref_span is not None and lh_span > 10:
                 mono_depth_m = DEPTH_MID_M * _left_mono_ref_span / lh_span
@@ -1008,16 +1037,28 @@ def _update(data:         mujoco.MjData,
             cv2.putText(frame_l, calib_txt, (20, h // 2),
                         cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 0, 255), 3)
 
-        # Top-right: depth readout (large)
+        # Top-right: depth readout + sim_y (diagnostic)
         if depth_cm is not None:
             depth_str = f"DEPTH: {depth_cm:.0f} cm"
             d_col = (0, 220, 0)
         else:
-            depth_str = "DEPTH: ---"
+            depth_str = "DEPTH: --- (hors plage ou MONO)"
             d_col = (0, 165, 255)
-        txt_size = cv2.getTextSize(depth_str, cv2.FONT_HERSHEY_SIMPLEX, 0.8, 2)[0]
+        txt_size = cv2.getTextSize(depth_str, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2)[0]
         cv2.putText(frame_l, depth_str, (w - txt_size[0] - 20, 35),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, d_col, 2)
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, d_col, 2)
+        # sim_y (Y dans MuJoCo = profondeur/avant-arrière)
+        simy_str = f"sim_Y: {sim_y:.3f} m"
+        simy_col = (0, 220, 0) if depth_cm is not None else (0, 165, 255)
+        ts2 = cv2.getTextSize(simy_str, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 1)[0]
+        cv2.putText(frame_l, simy_str, (w - ts2[0] - 20, 62),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, simy_col, 1)
+        # mocap Y actuel
+        if _wrist_ref_angle is not None:
+            mocy_str = f"mocap_Y: {float(data.mocap_pos[mid][1]):.3f} m"
+            ts3 = cv2.getTextSize(mocy_str, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)[0]
+            cv2.putText(frame_l, mocy_str, (w - ts3[0] - 20, 85),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
 
         # Bottom: rotation debug per axis (large text)
         rx_deg = float(np.degrees(wrist_x))
@@ -1113,6 +1154,12 @@ _right_ref_pos = None
 _right_ee_start = None
 _last_target_wrist_uv = None
 
+# G1 bras IK : positions de référence à la calibration
+_g1_right_ref_pos  = None   # mocap_pos[mid] au moment de la calibration
+_g1_left_ref_pos   = None   # mocap_pos[mid_l] au moment de la calibration
+_g1_right_ee_start = None   # xpos[G1 right EE] à la calibration
+_g1_left_ee_start  = None   # xpos[G1 left  EE] à la calibration
+
 # Torso-relative calibration references (pose world coords, shoulder→wrist)
 _mp_right_hand_rel_ref = None   # vecteur de référence épaule droite → poignet droit
 _mp_left_hand_rel_ref  = None   # vecteur de référence épaule gauche → poignet gauche
@@ -1125,6 +1172,7 @@ _robot_reach_left = None
 _robot_reach_right = None
 _robot_shoulder_w = None
 _last_morph_print_time = 0.0
+_last_depth_log_time   = 0.0   # throttle pour le log depth console
 
 # Auto-calibration timer (seconds after viewer opens)
 AUTO_CALIB_SEC = 10
@@ -1164,6 +1212,7 @@ def _key_callback(keycode):
 # ── Entry point ───────────────────────────────────────────────────────────────
 def main():
     global _frame_q, _start_time, _robot_reach_left, _robot_reach_right, _robot_shoulder_w
+    global _g1_right_ref_pos, _g1_left_ref_pos, _g1_right_ee_start, _g1_left_ee_start
 
     # Hardware
     # Pass y_offset so vertical alignment is ready when STEREO_DEPTH is re-enabled.
@@ -1172,9 +1221,65 @@ def main():
     tracker      = StereoHandTracker(zed)
     pose_tracker = ArmTracker(zed)
 
-    # Physics
-    model = mujoco.MjModel.from_xml_path(_SCENE_XML)
+    # Physics — compose scene + G1 humanoid fixe en arrière-plan
+    if _G1_XML is not None:
+        _scene_spec = mujoco.MjSpec.from_file(_SCENE_XML)
+        _g1_spec    = mujoco.MjSpec.from_file(_G1_XML)
+        _g1_frame      = _scene_spec.worldbody.add_frame()
+        _g1_frame.pos  = _G1_POS
+        _g1_frame.quat = _G1_QUAT
+        _scene_spec.attach(_g1_spec, prefix="g1_", suffix="", frame=_g1_frame)
+        model = _scene_spec.compile()
+    else:
+        model = mujoco.MjModel.from_xml_path(_SCENE_XML)
     data  = mujoco.MjData(model)
+
+    # Désactiver TOUTES les collisions du G1 (il est purement visuel).
+    # Sans ça, les pieds du G1 pénètrent légèrement dans le sol (z ≈ -0.036 m),
+    # ce qui génère des forces de contact gigantesques → segfault dans le renderer.
+    if _G1_XML is not None:
+        for _gi in range(model.ngeom):
+            _bid  = model.geom_bodyid[_gi]
+            _bname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, _bid)
+            if _bname and _bname.startswith("g1_"):
+                model.geom_contype[_gi]    = 0
+                model.geom_conaffinity[_gi] = 0
+
+    # Gel G1 : uniquement tronc + jambes (les bras sont contrôlés par IK)
+    _G1_ARM_KW = ("shoulder", "elbow", "wrist")
+    _g1_qpos_slices: list[slice] = []
+    _g1_dof_slices:  list[slice] = []
+    _g1_qpos_init:   list        = []
+    if _G1_XML is not None:
+        mujoco.mj_forward(model, data)
+        for _ji in range(model.njnt):
+            _jname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, _ji)
+            if not (_jname and _jname.startswith("g1_")):
+                continue
+            if any(_kw in _jname for _kw in _G1_ARM_KW):
+                continue  # bras : contrôlés par IK, pas gelés
+            _jtype  = model.jnt_type[_ji]
+            _nq     = 7 if _jtype == mujoco.mjtJoint.mjJNT_FREE else (4 if _jtype == mujoco.mjtJoint.mjJNT_BALL else 1)
+            _nv     = 6 if _jtype == mujoco.mjtJoint.mjJNT_FREE else (3 if _jtype == mujoco.mjtJoint.mjJNT_BALL else 1)
+            _qa     = int(model.jnt_qposadr[_ji])
+            _da     = int(model.jnt_dofadr[_ji])
+            _g1_qpos_slices.append(slice(_qa, _qa + _nq))
+            _g1_dof_slices.append(slice(_da, _da + _nv))
+            _g1_qpos_init.append(data.qpos[_qa:_qa + _nq].copy())
+
+    # G1 bras IK (uniquement si G1 présent)
+    g1_right_arm_ik = None
+    g1_left_arm_ik  = None
+    if _G1_XML is not None:
+        try:
+            g1_right_arm_ik = ArmIKSolver(model, side="g1_right",
+                                           damping=5e-3, ik_step=0.6,
+                                           ik_max_iters=2, recovery_max_iters=6)
+            g1_left_arm_ik  = ArmIKSolver(model, side="g1_left",
+                                           damping=5e-3, ik_step=0.6,
+                                           ik_max_iters=2, recovery_max_iters=6)
+        except Exception as _e:
+            print(f"[G1 IK] Impossible d'initialiser : {_e}")
 
     # Mocap body indices
     mid   = model.body("hand_proxy").mocapid[0]
@@ -1231,12 +1336,42 @@ def main():
                     mid_l=mid_l, left_joint_f=left_joint_f, left_pos2_f=left_pos2_f,
                     left_orient_f=left_orient_f, left_pitch_f2=left_pitch_f2, left_yaw_f2=left_yaw_f2)
 
+            # ── G1 bras IK ────────────────────────────────────────────────────
+            if g1_right_arm_ik is not None:
+                # Capturer la référence au premier frame après calibration
+                if _wrist_ref_angle is not None and _g1_right_ref_pos is None:
+                    _g1_right_ref_pos  = data.mocap_pos[mid].copy()
+                    mujoco.mj_forward(model, data)
+                    _g1_right_ee_start = data.xpos[g1_right_arm_ik.ee_body_id].copy()
+                # Résoudre IK droite
+                if _g1_right_ref_pos is not None:
+                    _g1_target_r = _g1_right_ee_start + (data.mocap_pos[mid] - _g1_right_ref_pos)
+                    g1_right_arm_ik.solve(model, data, _g1_target_r, np.array([1., 0., 0., 0.]))
+
+            if g1_left_arm_ik is not None and mid_l is not None:
+                if _wrist_ref_angle is not None and _g1_left_ref_pos is None:
+                    _g1_left_ref_pos  = data.mocap_pos[mid_l].copy()
+                    mujoco.mj_forward(model, data)
+                    _g1_left_ee_start = data.xpos[g1_left_arm_ik.ee_body_id].copy()
+                if _g1_left_ref_pos is not None:
+                    _g1_target_l = _g1_left_ee_start + (data.mocap_pos[mid_l] - _g1_left_ref_pos)
+                    g1_left_arm_ik.solve(model, data, _g1_target_l, np.array([1., 0., 0., 0.]))
+
             for _ in range(N_SUBSTEPS):
+                # Geler le G1 : tronc + jambes seulement (bras = IK)
+                for _sl, _q0 in zip(_g1_qpos_slices, _g1_qpos_init):
+                    data.qpos[_sl] = _q0
+                for _sl in _g1_dof_slices:
+                    data.qvel[_sl] = 0.0
                 mujoco.mj_step(model, data)
                 if arm_ik is not None:
                     arm_ik.clamp_after_step(data)
                 if left_arm_ik is not None:
                     left_arm_ik.clamp_after_step(data)
+                if g1_right_arm_ik is not None:
+                    g1_right_arm_ik.clamp_after_step(data)
+                if g1_left_arm_ik is not None:
+                    g1_left_arm_ik.clamp_after_step(data)
             v.sync()
 
     # Clean shutdown

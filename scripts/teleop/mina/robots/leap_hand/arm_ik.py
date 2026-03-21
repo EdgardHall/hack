@@ -42,6 +42,29 @@ _LEFT_ACTS = [
 ]
 _LEFT_EE = "arm_left_hand_link"
 
+# ── G1 humanoid arm config ────────────────────────────────────────────────────
+_G1_RIGHT_JOINTS = [
+    "g1_right_shoulder_pitch_joint",
+    "g1_right_shoulder_roll_joint",
+    "g1_right_shoulder_yaw_joint",
+    "g1_right_elbow_joint",
+    "g1_right_wrist_roll_joint",
+    "g1_right_wrist_pitch_joint",
+    "g1_right_wrist_yaw_joint",
+]
+_G1_RIGHT_EE = "g1_right_wrist_yaw_link"
+
+_G1_LEFT_JOINTS = [
+    "g1_left_shoulder_pitch_joint",
+    "g1_left_shoulder_roll_joint",
+    "g1_left_shoulder_yaw_joint",
+    "g1_left_elbow_joint",
+    "g1_left_wrist_roll_joint",
+    "g1_left_wrist_pitch_joint",
+    "g1_left_wrist_yaw_joint",
+]
+_G1_LEFT_EE = "g1_left_wrist_yaw_link"
+
 
 class ArmIKSolver:
     """Hybrid delta IK with direct kinematic qpos control.
@@ -82,18 +105,26 @@ class ArmIKSolver:
         # Per-joint weights for the DLS regularisation matrix.
         # Smaller weight → joint preferred (cheaper to move).
         # Default: elbow_pitch (index 3) gets 0.25× → used 4× more than others.
-        n = 5  # n_arm before jnt_names is resolved below
-        if joint_weights is not None:
-            self._jnt_w = np.array(joint_weights, dtype=float)
-        else:
-            self._jnt_w = np.array([1.0, 1.0, 1.0, 0.25, 1.0])
-
         if side == "right":
             jnt_names, act_names, ee_body = _RIGHT_JOINTS, _RIGHT_ACTS, _RIGHT_EE
         elif side == "left":
             jnt_names, act_names, ee_body = _LEFT_JOINTS, _LEFT_ACTS, _LEFT_EE
+        elif side == "g1_right":
+            # G1 : actuator names == joint names
+            jnt_names, act_names, ee_body = _G1_RIGHT_JOINTS, _G1_RIGHT_JOINTS, _G1_RIGHT_EE
+        elif side == "g1_left":
+            jnt_names, act_names, ee_body = _G1_LEFT_JOINTS, _G1_LEFT_JOINTS, _G1_LEFT_EE
         else:
-            raise ValueError(f"side must be 'right' or 'left', got {side!r}")
+            raise ValueError(f"side must be 'right'|'left'|'g1_right'|'g1_left', got {side!r}")
+
+        n = len(jnt_names)
+        if joint_weights is not None:
+            self._jnt_w = np.array(joint_weights, dtype=float)
+        elif side in ("g1_right", "g1_left"):
+            # 7 joints: give elbow (index 3) lower weight → preferred
+            self._jnt_w = np.array([1.0, 1.0, 1.0, 0.25, 1.0, 1.0, 1.0])
+        else:
+            self._jnt_w = np.array([1.0, 1.0, 1.0, 0.25, 1.0])
 
         self.ee_body_id = model.body(ee_body).id
         self.n_arm = len(jnt_names)
@@ -113,7 +144,8 @@ class ArmIKSolver:
              for n in act_names], dtype=int)
 
         self.jacp = np.zeros((3, model.nv))
-        self._last_q = None
+        # Initialise à zéro pour que clamp_after_step soit actif dès le début
+        self._last_q = np.zeros(self.n_arm)
 
     def solve(self, model: mujoco.MjModel, data: mujoco.MjData,
               target_pos: np.ndarray, target_quat: np.ndarray) -> dict:

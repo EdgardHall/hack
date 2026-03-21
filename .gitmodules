@@ -13,3 +13,6 @@
 [submodule "source/mina_assets"]
 	path = source/mina_assets
 	url = git@github.com:SAPIEN-AIT/mina-assets.git
+[submodule "source/imu"]
+	path = source/imu
+	url = https://github.com/EdgardHall/imu.git
