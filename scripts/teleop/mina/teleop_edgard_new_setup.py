@@ -39,6 +39,7 @@ from vision.smoother                     import OneEuroFilter
 from robots.inspire_hand.ik_retargeting  import IKRetargeter
 from robots.leap_hand.ik_retargeting     import palm_quat
 from robots.leap_hand.arm_ik             import ArmIKSolver
+import _imu_reader
 
 # ── Tunable constants ─────────────────────────────────────────────────────────
 CAMERA_ID    = 4       # 0 = webcam / seule caméra détectée. Mettre 1 quand la ZED est branchée.
@@ -91,6 +92,14 @@ MOCAP_MAX_STEP = 0.015  # max position change per frame (m) — prevents telepor
 RY_POS_BOOST   = 1.2    # reduced yaw sensitivity (positive side)
 RY_NEG_BOOST   = 2.0    # reduced yaw sensitivity (negative side)
 RZ_RY_DECOUPLE = 0.6    # subtract this × Ry from Rz to cancel cross-talk
+
+# ── IMU orientation (right hand) ─────────────────────────────────────────────
+USE_IMU_ORIENTATION = True   # True = IMU pilote l'orientation, False = MediaPipe
+IMU_SCALE      = 1.0         # gain global sur les deltas IMU (1.0 = 1:1)
+# Mapping IMU Euler → axes MuJoCo wrist  (index: 0=roll 1=pitch 2=yaw, signe: +1 ou -1)
+IMU_MAP_RZ = ( 1, +1.0)   # wrist_z (roll  body-Rz) ← IMU euler[1]
+IMU_MAP_RX = ( 0, +1.0)   # wrist_x (pitch body-Rx) ← IMU euler[0]
+IMU_MAP_RY = ( 2, +1.0)   # wrist_y (yaw   body-Ry) ← IMU euler[2]
 
 # Morphological calibration (human -> robot scale)
 MORPH_SCALE_MIN = 0.60
@@ -389,6 +398,7 @@ def _update(data:         mujoco.MjData,
     """
     global _wrist_ref_angle, _wrist_calib_count, _pitch_ref_angle, _pitch_calib_count, _yaw_ref_angle, _yaw_calib_count, _last_hand_time, _calibrate_flag, _left_calib_flag, _left_mocap_teleport, _left_ref_pos, _left_ee_start, _last_left_target, _left_mono_ref_span
     global _left_wrist_ref_angle, _left_pitch_ref_angle, _left_yaw_ref_angle
+    global _last_imu_debug_time, _imu_calib_ref
     global _right_ref_pos, _right_ee_start, _arm_scale_left, _arm_scale_right
     global _g1_right_ref_pos, _g1_left_ref_pos, _g1_right_ee_start, _g1_left_ee_start
     global _robot_reach_left, _robot_reach_right, _robot_shoulder_w
@@ -596,7 +606,7 @@ def _update(data:         mujoco.MjData,
                     y_m = float(pc_val[1])
                     sim_x  = -x_m * TRANS_SCALE
                     sim_y  = START_Y + y_m * TRANS_SCALE
-                    sim_z  = START_Z + (DEPTH_MID_M - depth_m) * DEPTH_SCALE * TRANS_SCALE
+                    sim_z  = START_Z - (DEPTH_MID_M - depth_m) * DEPTH_SCALE * TRANS_SCALE
                     depth_cm   = depth_m * 100
                     hud_mode   = "ZED DEPTH"
                     hud_col    = (0, 220, 0)
@@ -685,7 +695,21 @@ def _update(data:         mujoco.MjData,
             _arm_scale_right = 1.0
             #print("[MORPH] Pose indisponible: scale=1.0")
 
-        # print("[CALIB] Orientation de référence capturée (auto)." if auto_trigger else "[CALIB] Orientation de référence capturée.")
+        # ── Debug IMU à la calibration ──────────────────────────────────
+        _imu_snap = _imu_reader.get_latest()
+        _imu_calib_ref = {}
+        if _imu_snap.get('euler'): _imu_calib_ref['euler'] = list(_imu_snap['euler'])
+        if _imu_snap.get('quat'):  _imu_calib_ref['quat']  = list(_imu_snap['quat'])
+        if _imu_snap.get('acc'):   _imu_calib_ref['acc']   = list(_imu_snap['acc'])
+        if _imu_snap.get('gyr'):   _imu_calib_ref['gyr']   = list(_imu_snap['gyr'])
+        print("=" * 70)
+        print("[CALIB-IMU] Référence capturée à la calibration (main droite)")
+        e = _imu_calib_ref.get('euler')
+        if e: print(f"  IMU Euler ref   Rx={e[0]:+8.3f}°  Ry={e[1]:+8.3f}°  Rz={e[2]:+8.3f}°")
+        else: print("  IMU Euler ref   — pas de données IMU disponibles")
+        print(f"  MediaPipe ref   roll={float(np.degrees(raw_angle)):+8.3f}°  "
+              f"pitch={float(np.degrees(raw_pitch)):+8.3f}°  yaw={float(np.degrees(raw_yaw)):+8.3f}°")
+        print("=" * 70)
 
     # ── Before calibration: hand frozen at start pose ─────────────────
     if _wrist_ref_angle is None:
@@ -700,50 +724,87 @@ def _update(data:         mujoco.MjData,
             new_pos = data.mocap_pos[mid] + delta_pos * (MOCAP_MAX_STEP / dist)
         data.mocap_pos[mid] = new_pos
 
-        # Roll (Rz)
-        delta = (raw_angle - _wrist_ref_angle + np.pi) % (2 * np.pi) - np.pi
-        delta = +delta
-        delta = float(np.clip(delta, -0.9, 0.9))
-        delta = float(orient_f(np.array([delta]))[0])
-        if abs(delta) < WRIST_DZ_RZ:
-            delta = 0.0
-        else:
-            delta = np.sign(delta) * (abs(delta) - WRIST_DZ_RZ)
-        wrist_z = float(np.clip(delta * WRIST_SCALE * 0.9, -WRIST_MAX_RAD, WRIST_MAX_RAD))
+        _imu_cur  = _imu_reader.get_latest()
+        _ie       = _imu_cur.get('euler')
+        _ref_e    = _imu_calib_ref.get('euler')
+        _imu_ok   = USE_IMU_ORIENTATION and (_ie is not None) and (_ref_e is not None)
 
-        # Pitch (Rx)
-        delta_p = (raw_pitch - _pitch_ref_angle + np.pi) % (2 * np.pi) - np.pi
-        delta_p = delta_p
-        delta_p = float(np.clip(delta_p, -0.9, 0.9))
-        delta_p = float(pitch_f(np.array([delta_p]))[0])
-        if abs(delta_p) < WRIST_DZ_RX:
-            delta_p = 0.0
-        else:
-            delta_p = np.sign(delta_p) * (abs(delta_p) - WRIST_DZ_RX)
-        wrist_x = float(np.clip(-delta_p * WRIST_SCALE * 5.0, -WRIST_MAX_RAD, WRIST_MAX_RAD))
+        _IMU_DZ = 0.02   # deadzone IMU réduite (~1°) — l'IMU est plus stable que MP
 
-        # Yaw (Ry) — boost positive side to compensate MediaPipe .z asymmetry
-        delta_y = (raw_yaw - _yaw_ref_angle + np.pi) % (2 * np.pi) - np.pi
-        delta_y = -delta_y
-        if delta_y > 0:
-            delta_y *= RY_POS_BOOST
-        else:
-            delta_y *= RY_NEG_BOOST
-        delta_y = float(np.clip(delta_y, -0.9, 0.9))
-        delta_y = float(yaw_f(np.array([delta_y]))[0])
-        if abs(delta_y) < WRIST_DZ_RY:
-            delta_y = 0.0
-        else:
-            delta_y = np.sign(delta_y) * (abs(delta_y) - WRIST_DZ_RY)
-        wrist_y = float(np.clip(-delta_y * WRIST_SCALE, -WRIST_MAX_RAD, WRIST_MAX_RAD))
+        if _imu_ok:
+            # ── Orientation depuis IMU (deltas depuis calibration, en radians) ──
+            _imu_d = [np.radians(_ie[i] - _ref_e[i]) for i in range(3)]
 
-        # Decouple: shrink Rz toward zero when Ry is active (kills cross-talk)
+            idx_z, sign_z = IMU_MAP_RZ
+            d_z = sign_z * _imu_d[idx_z] * IMU_SCALE
+            d_z = float(orient_f(np.array([d_z]))[0])
+            d_z = 0.0 if abs(d_z) < _IMU_DZ else np.sign(d_z) * (abs(d_z) - _IMU_DZ)
+            wrist_z = float(np.clip(d_z, -WRIST_MAX_RAD, WRIST_MAX_RAD))
+
+            idx_x, sign_x = IMU_MAP_RX
+            d_x = sign_x * _imu_d[idx_x] * IMU_SCALE
+            d_x = float(pitch_f(np.array([d_x]))[0])
+            d_x = 0.0 if abs(d_x) < _IMU_DZ else np.sign(d_x) * (abs(d_x) - _IMU_DZ)
+            wrist_x = float(np.clip(d_x, -WRIST_MAX_RAD, WRIST_MAX_RAD))
+
+            idx_y, sign_y = IMU_MAP_RY
+            d_y = sign_y * _imu_d[idx_y] * IMU_SCALE
+            d_y = float(yaw_f(np.array([d_y]))[0])
+            d_y = 0.0 if abs(d_y) < _IMU_DZ else np.sign(d_y) * (abs(d_y) - _IMU_DZ)
+            wrist_y = float(np.clip(d_y, -WRIST_MAX_RAD, WRIST_MAX_RAD))
+
+        else:
+            # ── Fallback MediaPipe ────────────────────────────────────────────
+            delta = (raw_angle - _wrist_ref_angle + np.pi) % (2 * np.pi) - np.pi
+            delta = float(np.clip(delta, -0.9, 0.9))
+            delta = float(orient_f(np.array([delta]))[0])
+            delta = 0.0 if abs(delta) < WRIST_DZ_RZ else np.sign(delta) * (abs(delta) - WRIST_DZ_RZ)
+            wrist_z = float(np.clip(delta * WRIST_SCALE * 0.9, -WRIST_MAX_RAD, WRIST_MAX_RAD))
+
+            delta_p = (raw_pitch - _pitch_ref_angle + np.pi) % (2 * np.pi) - np.pi
+            delta_p = float(np.clip(delta_p, -0.9, 0.9))
+            delta_p = float(pitch_f(np.array([delta_p]))[0])
+            delta_p = 0.0 if abs(delta_p) < WRIST_DZ_RX else np.sign(delta_p) * (abs(delta_p) - WRIST_DZ_RX)
+            wrist_x = float(np.clip(-delta_p * WRIST_SCALE * 5.0, -WRIST_MAX_RAD, WRIST_MAX_RAD))
+
+            delta_y = (raw_yaw - _yaw_ref_angle + np.pi) % (2 * np.pi) - np.pi
+            delta_y = -delta_y
+            delta_y *= RY_POS_BOOST if delta_y > 0 else RY_NEG_BOOST
+            delta_y = float(np.clip(delta_y, -0.9, 0.9))
+            delta_y = float(yaw_f(np.array([delta_y]))[0])
+            delta_y = 0.0 if abs(delta_y) < WRIST_DZ_RY else np.sign(delta_y) * (abs(delta_y) - WRIST_DZ_RY)
+            wrist_y = float(np.clip(-delta_y * WRIST_SCALE, -WRIST_MAX_RAD, WRIST_MAX_RAD))
+
+        # ── Debug MediaPipe vs IMU (1 Hz) ─────────────────────────────────
+        _imu_now = _time.monotonic()
+        if _imu_now - _last_imu_debug_time >= 1.0:
+            _last_imu_debug_time = _imu_now
+            _ia   = _imu_cur.get('acc')   if _imu_ok else None
+            _ref_a = _imu_calib_ref.get('acc')
+            if _ie and _ref_e:
+                _rx = f'{_ie[0]-_ref_e[0]:+.2f}'; _ry = f'{_ie[1]-_ref_e[1]:+.2f}'; _rz = f'{_ie[2]-_ref_e[2]:+.2f}'
+            else:
+                _rx = _ry = _rz = '  N/A '
+            if _ia and _ref_a:
+                _ax = f'{_ia[0]-_ref_a[0]:+.2f}'; _ay = f'{_ia[1]-_ref_a[1]:+.2f}'; _az = f'{_ia[2]-_ref_a[2]:+.2f}'
+            else:
+                _ax = _ay = _az = '  N/A '
+            mp_droll  = float(np.degrees(raw_angle - _wrist_ref_angle))
+            mp_dpitch = float(np.degrees(raw_pitch - _pitch_ref_angle))
+            mp_dyaw   = float(np.degrees(raw_yaw   - _yaw_ref_angle))
+            src = "IMU[actif]" if _imu_ok else "IMU[N/A→MP]"
+            print(f"{src}  drx={_rx}°  dry={_ry}°  drz={_rz}°    dax={_ax}  day={_ay}  daz={_az} m/s²")
+            print(f"MP         drx={mp_dpitch:+.2f}°  dry={mp_dyaw:+.2f}°  drz={mp_droll:+.2f}°")
+            print(f"wrist      x={wrist_x:+.3f}  y={wrist_y:+.3f}  z={wrist_z:+.3f} rad")
+
+        # Decouple uniquement en mode MediaPipe (cross-talk inexistant avec IMU)
         wrist_z_raw = wrist_z
-        reduction = RZ_RY_DECOUPLE * abs(wrist_y)
-        if abs(wrist_z) > reduction:
-            wrist_z = wrist_z - np.sign(wrist_z) * reduction
-        else:
-            wrist_z = 0.0
+        if not _imu_ok:
+            reduction = RZ_RY_DECOUPLE * abs(wrist_y)
+            if abs(wrist_z) > reduction:
+                wrist_z = wrist_z - np.sign(wrist_z) * reduction
+            else:
+                wrist_z = 0.0
 
         # Incremental rotation: small per-axis quats applied to BASE_QUAT
         # in the body-local frame (avoids gimbal lock)
@@ -1258,9 +1319,11 @@ _robot_reach_right = None
 _robot_shoulder_w = None
 _last_morph_print_time = 0.0
 _last_depth_log_time   = 0.0   # throttle pour le log depth console
+_last_imu_debug_time   = 0.0   # throttle 1 Hz pour le print IMU vs MP
+_imu_calib_ref: dict   = {}    # référence IMU capturée à la calibration
 
 # Auto-calibration timer (seconds after viewer opens)
-AUTO_CALIB_SEC = 10
+AUTO_CALIB_SEC = 20
 _start_time = None      # set once in main()
 
 
@@ -1444,6 +1507,14 @@ def main():
     import time as _time
     _start_time = _time.monotonic()
 
+    # ── IMU right hand (LPMS-B2) ─────────────────────────────────────────
+    _imu_reader.start()
+    print("[IMU] Attente connexion IMU (max 15s)…")
+    if _imu_reader.wait_ready(timeout=15.0):
+        print("[IMU] ✓ IMU prêt — calibration dans 20s")
+    else:
+        print("[IMU] ⚠  IMU non disponible dans les 15s — calibration quand même dans 20s")
+
     # ── Boucle principale ─────────────────────────────────────────────────────
     with mujoco.viewer.launch_passive(model, data, key_callback=_key_callback) as v:
         while v.is_running():
@@ -1505,6 +1576,7 @@ def main():
         if _hands_proc.is_alive():
             _hands_proc.terminate()
 
+    _imu_reader.stop()
     zed.close()
     pose_tracker.close()
     cv2.destroyAllWindows()
